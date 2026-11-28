@@ -1,0 +1,14 @@
+build/
+build-*/
+.selfcheck/
+.labcheck/
+.git/
+harness
+harness.exe
+harness-race
+unit_tests
+unit_tests.exe
+*.a
+*.so
+*.o
+*.obj
