@@ -1,0 +1,270 @@
+use std::cell::UnsafeCell;
+use std::collections::{HashSet, VecDeque};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub struct Node {
+    pub next: AtomicPtr<Node>,
+    pub value: u64,
+}
+
+impl Node {
+    fn into_raw(value: u64) -> *mut Node {
+        Box::into_raw(Box::new(Node {
+            next: AtomicPtr::new(ptr::null_mut()),
+            value,
+        }))
+    }
+}
+
+struct PoolFree {
+    queue: VecDeque<*mut Node>,
+    set: HashSet<*mut Node>,
+}
+
+pub struct NodePool {
+    free: Mutex<PoolFree>,
+    allocated: AtomicU64,
+    recycled: AtomicU64,
+    freed: AtomicU64,
+}
+
+unsafe impl Send for NodePool {}
+unsafe impl Sync for NodePool {}
+
+impl NodePool {
+    pub fn new() -> Self {
+        Self {
+            free: Mutex::new(PoolFree {
+                queue: VecDeque::new(),
+                set: HashSet::new(),
+            }),
+            allocated: AtomicU64::new(0),
+            recycled: AtomicU64::new(0),
+            freed: AtomicU64::new(0),
+        }
+    }
+
+    pub fn allocate(&self, value: u64) -> *mut Node {
+        let recycled = {
+            let mut free = self.free.lock().expect("список свободных отравлен");
+            let popped = free.queue.pop_front();
+            if let Some(node) = popped {
+                free.set.remove(&node);
+            }
+            popped
+        };
+
+        match recycled {
+            Some(node) => {
+                unsafe {
+                    (*node).value = value;
+                    (*node).next.store(ptr::null_mut(), Ordering::Relaxed);
+                }
+                self.recycled.fetch_add(1, Ordering::Relaxed);
+                node
+            }
+            None => {
+                self.allocated.fetch_add(1, Ordering::Relaxed);
+                Node::into_raw(value)
+            }
+        }
+    }
+
+    pub unsafe fn release(&self, node: *mut Node) {
+        if node.is_null() {
+            return;
+        }
+        let mut free = self.free.lock().expect("список свободных отравлен");
+        if free.set.insert(node) {
+            free.queue.push_back(node);
+            self.freed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn allocated(&self) -> u64 {
+        self.allocated.load(Ordering::Relaxed)
+    }
+
+    pub fn recycled(&self) -> u64 {
+        self.recycled.load(Ordering::Relaxed)
+    }
+
+    pub fn freed(&self) -> u64 {
+        self.freed.load(Ordering::Relaxed)
+    }
+
+    pub fn free_len(&self) -> usize {
+        self.free.lock().map(|free| free.queue.len()).unwrap_or(0)
+    }
+
+    pub fn clear_free(&self) {
+        let mut free = self.free.lock().expect("список свободных отравлен");
+        free.set.clear();
+        for node in free.queue.drain(..) {
+            unsafe { drop(Box::from_raw(node)) };
+        }
+    }
+}
+
+impl Default for NodePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NodePool {
+    fn drop(&mut self) {
+        let free = self.free.get_mut().expect("список свободных отравлен");
+        free.set.clear();
+        for node in free.queue.drain(..) {
+            unsafe { drop(Box::from_raw(node)) };
+        }
+    }
+}
+
+pub const MAX_THREADS: usize = 256;
+const SCAN_THRESHOLD: usize = 2 * MAX_THREADS;
+
+pub type SharedPool = Arc<NodePool>;
+pub type SharedRegistry = Arc<Registry>;
+
+#[repr(align(64))]
+struct Slot {
+    hazard: AtomicPtr<Node>,
+    used: AtomicBool,
+    deferred: UnsafeCell<Vec<*mut Node>>,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            hazard: AtomicPtr::new(ptr::null_mut()),
+            used: AtomicBool::new(false),
+            deferred: UnsafeCell::new(Vec::new()),
+        }
+    }
+}
+
+pub struct Registry {
+    slots: Vec<Slot>,
+    pending: AtomicUsize,
+    pool: SharedPool,
+}
+
+unsafe impl Send for Registry {}
+unsafe impl Sync for Registry {}
+
+impl Registry {
+    pub fn new(pool: SharedPool) -> Self {
+        Self {
+            slots: (0..MAX_THREADS).map(|_| Slot::new()).collect(),
+            pending: AtomicUsize::new(0),
+            pool,
+        }
+    }
+
+    fn acquire_slot(&self) -> Option<usize> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot
+                .used
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                slot.hazard.store(ptr::null_mut(), Ordering::Relaxed);
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn release_slot(&self, slot: usize) {
+        self.slots[slot].hazard.store(ptr::null_mut(), Ordering::SeqCst);
+        self.slots[slot].used.store(false, Ordering::Release);
+    }
+
+    pub fn guard(&self) -> Option<Guard<'_>> {
+        self.acquire_slot().map(|slot| Guard {
+            registry: self,
+            slot,
+        })
+    }
+
+    fn protected_set(&self) -> Vec<*mut Node> {
+        self.slots
+            .iter()
+            .map(|slot| slot.hazard.load(Ordering::SeqCst))
+            .filter(|node| !node.is_null())
+            .collect()
+    }
+
+    pub unsafe fn retire(&self, slot: usize, node: *mut Node) {
+        debug_assert!(slot < MAX_THREADS);
+        let deferred = unsafe { &mut *self.slots[slot].deferred.get() };
+        deferred.push(node);
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        if deferred.len() < SCAN_THRESHOLD {
+            return;
+        }
+
+        let batch = std::mem::take(deferred);
+        let protected = self.protected_set();
+        let mut released = 0usize;
+        for candidate in batch {
+            if protected.contains(&candidate) {
+                deferred.push(candidate);
+            } else {
+                unsafe { self.pool.release(candidate) };
+                released += 1;
+            }
+        }
+        if released > 0 {
+            self.pending.fetch_sub(released, Ordering::Relaxed);
+        }
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            for node in slot.deferred.get_mut().drain(..) {
+                unsafe { self.pool.release(node) };
+            }
+        }
+        *self.pending.get_mut() = 0;
+    }
+}
+
+pub struct Guard<'a> {
+    registry: &'a Registry,
+    slot: usize,
+}
+
+impl<'a> Guard<'a> {
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn protect(&self, node: *mut Node) {
+        self.registry.slots[self.slot]
+            .hazard
+            .store(node, Ordering::SeqCst);
+    }
+
+    pub fn clear(&self) {
+        self.registry.slots[self.slot]
+            .hazard
+            .store(ptr::null_mut(), Ordering::SeqCst);
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.registry.release_slot(self.slot);
+    }
+}
