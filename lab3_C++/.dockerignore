@@ -1,0 +1,15 @@
+# Сборочные каталоги и артефакты не нужны внутри образа:
+# проект собирается в нём с нуля.
+build/
+build-*/
+.selfcheck/
+.labcheck/
+.git/
+harness
+harness.exe
+unit_tests
+unit_tests.exe
+*.a
+*.so
+*.o
+*.obj
