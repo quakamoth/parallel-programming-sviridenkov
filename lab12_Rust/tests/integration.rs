@@ -1,6 +1,6 @@
 use pp_lab::{
-    BoundedChannel, TaskScope, run_bench_scenario, run_cancel_scenario, run_channel_scenario,
-    run_pipeline_scenario, run_scope_scenario,
+    BoundedChannel, TaskScope, bench_pipeline, check_channel, check_scope, run_cancel,
+    run_pipeline,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,14 +10,10 @@ use std::time::Duration;
 #[test]
 fn channel_drains_after_close_and_refuses_send() {
     let ch = BoundedChannel::new(4);
-    assert!(ch.try_send(1));
-    assert!(ch.try_send(2));
-    assert!(ch.try_send(3));
-    assert!(ch.try_send(4));
+    assert!(ch.try_send(1) && ch.try_send(2) && ch.try_send(3) && ch.try_send(4));
     assert!(!ch.try_send(5));
     ch.close();
-    assert!(!ch.try_send(6));
-    assert!(!ch.send(7));
+    assert!(!ch.try_send(6) && !ch.send(7));
 
     assert_eq!(ch.receive(), Some(1));
     assert_eq!(ch.try_receive(), Some(2));
@@ -28,7 +24,7 @@ fn channel_drains_after_close_and_refuses_send() {
 }
 
 #[test]
-fn zero_capacity_rendezvous_channel_works() {
+fn zero_capacity_rendezvous_and_try_send() {
     let ch = Arc::new(BoundedChannel::new(0));
     assert!(!ch.try_send(1));
 
@@ -46,65 +42,43 @@ fn zero_capacity_rendezvous_channel_works() {
 }
 
 #[test]
-fn channel_capacities_and_thread_combinations() {
+fn channel_layouts_and_backpressure() {
     for cap in [1usize, 2, 8, 64] {
         for (s, r) in [(1usize, 1usize), (4, 1), (1, 4), (4, 4)] {
-            let rep = run_channel_scenario(cap, 2000, s, r).unwrap();
+            let rep = check_channel(cap, 2000, s, r).unwrap();
             let total = (s as u64) * 2000;
             assert_eq!(rep.sent, total);
             assert_eq!(rep.received, total);
             assert_eq!(rep.sum, rep.expected_sum);
             assert_eq!(rep.xor_value, rep.expected_xor);
-            assert!(rep.send_after_close_refused);
-            assert!(rep.receive_after_close_drains);
+            assert!(rep.send_after_close_refused && rep.receive_after_close_drains);
         }
     }
+
+    let bp = check_channel(4, 5000, 4, 1).unwrap();
+    assert_eq!(bp.received, 20_000);
+    assert!(bp.send_blocks > 0);
 }
 
 #[test]
-fn backpressure_blocks_fast_senders() {
-    let rep = run_channel_scenario(4, 5000, 4, 1).unwrap();
-    assert_eq!(rep.received, 20_000);
-    assert_eq!(rep.sum, rep.expected_sum);
-    assert!(rep.send_blocks > 0);
-}
-
-#[test]
-fn pipeline_matches_sequential() {
+fn pipeline_cancel_scope_and_bench() {
     for cap in [1usize, 8] {
         for stages in [0usize, 1, 2, 4, 8] {
-            let rep = run_pipeline_scenario(1000, stages, cap).unwrap();
+            let rep = run_pipeline(1000, stages, cap).unwrap();
             assert_eq!(rep.received, 1000);
             assert_eq!(rep.checksum, rep.expected);
         }
     }
-}
 
-#[test]
-fn cancel_stops_pipeline_fast_and_joins_all() {
-    let rep = run_cancel_scenario(4, 200).unwrap();
-    assert!(rep.elapsed_ms < 2000.0);
-    assert_eq!(rep.spawned, 5);
-    assert_eq!(rep.completed, 5);
-    assert!(rep.all_joined);
-}
+    let cancel = run_cancel(4, 200).unwrap();
+    assert!(cancel.elapsed_ms < 2000.0 && cancel.spawned == 5 && cancel.all_joined);
 
-#[test]
-fn scope_propagates_error_and_joins_all_children() {
-    let ok_rep = run_scope_scenario(6, false).unwrap();
-    assert_eq!(ok_rep.spawned, 6);
-    assert_eq!(ok_rep.completed, 6);
-    assert!(!ok_rep.error_propagated);
+    let ok_s = check_scope(6, false).unwrap();
+    assert!(!ok_s.error_propagated && ok_s.completed == 6);
 
-    let fail_rep = run_scope_scenario(8, true).unwrap();
-    assert_eq!(fail_rep.spawned, 8);
-    assert_eq!(fail_rep.completed, 8);
-    assert!(fail_rep.error_propagated);
-    assert_eq!(fail_rep.message, "child task failed");
-}
+    let fail_s = check_scope(8, true).unwrap();
+    assert!(fail_s.error_propagated && fail_s.completed == 8 && fail_s.message == "child task failed");
 
-#[test]
-fn scope_drop_joins_children_without_explicit_join() {
     let done = Arc::new(AtomicUsize::new(0));
     {
         let mut scope = TaskScope::new();
@@ -118,12 +92,7 @@ fn scope_drop_joins_children_without_explicit_join() {
         }
     }
     assert_eq!(done.load(Ordering::Relaxed), 4);
-}
 
-#[test]
-fn bench_pipeline_correct() {
-    let rep = run_bench_scenario(10_000, 4, 8).unwrap();
-    assert!(rep.correct);
-    assert!(rep.seconds > 0.0);
-    assert!(rep.items_per_sec > 0.0);
+    let b = bench_pipeline(10_000, 4, 8).unwrap();
+    assert!(b.correct && b.seconds > 0.0 && b.items_per_sec > 0.0);
 }

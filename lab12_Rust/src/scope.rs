@@ -2,29 +2,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-/// Признак отмены поверх Arc<AtomicBool>.
 #[derive(Clone, Default)]
-pub struct CancelToken {
-    cancelled: Arc<AtomicBool>,
-}
+pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
     pub fn new() -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }
+        Self(Arc::new(AtomicBool::new(false)))
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.0.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire)
     }
 }
 
-struct ScopeShared {
+struct Shared {
     token: CancelToken,
     first_error: Mutex<Option<String>>,
     hooks: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
@@ -32,7 +27,7 @@ struct ScopeShared {
     completed: AtomicUsize,
 }
 
-impl ScopeShared {
+impl Shared {
     fn cancel_all(&self) {
         self.token.cancel();
         let guard = self.hooks.lock().unwrap();
@@ -40,21 +35,10 @@ impl ScopeShared {
             hook();
         }
     }
-
-    fn record_error(&self, msg: String) {
-        {
-            let mut guard = self.first_error.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(msg);
-            }
-        }
-        self.cancel_all();
-    }
 }
 
-/// Область структурной конкурентности: гарантирует завершение всех потомков.
 pub struct TaskScope {
-    shared: Arc<ScopeShared>,
+    shared: Arc<Shared>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -67,7 +51,7 @@ impl Default for TaskScope {
 impl TaskScope {
     pub fn new() -> Self {
         Self {
-            shared: Arc::new(ScopeShared {
+            shared: Arc::new(Shared {
                 token: CancelToken::new(),
                 first_error: Mutex::new(None),
                 hooks: Mutex::new(Vec::new()),
@@ -90,21 +74,15 @@ impl TaskScope {
         self.shared.completed.load(Ordering::Acquire)
     }
 
-    pub fn on_cancel<F>(&self, hook: F)
-    where
-        F: Fn() + Send + Sync + 'static,
-    {
-        if self.shared.token.is_cancelled() {
-            hook();
-            return;
+    pub fn on_cancel<F: Fn() + Send + Sync + 'static>(&self, hook: F) {
+        {
+            let mut guard = self.shared.hooks.lock().unwrap();
+            if !self.shared.token.is_cancelled() {
+                guard.push(Box::new(hook));
+                return;
+            }
         }
-        let mut guard = self.shared.hooks.lock().unwrap();
-        if self.shared.token.is_cancelled() {
-            drop(guard);
-            hook();
-            return;
-        }
-        guard.push(Box::new(hook));
+        hook();
     }
 
     pub fn cancel(&self) {
@@ -119,23 +97,30 @@ impl TaskScope {
         let shared = Arc::clone(&self.shared);
         let tok = self.shared.token.clone();
         self.handles.push(thread::spawn(move || {
-            if let Err(err) = func(tok) {
-                shared.record_error(err);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(tok)));
+            let err = match res {
+                Ok(Ok(())) => None,
+                Ok(Err(msg)) => Some(msg),
+                Err(_) => Some("child task panicked".into()),
+            };
+            if let Some(msg) = err {
+                let mut guard = shared.first_error.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(msg);
+                }
+                drop(guard);
+                shared.cancel_all();
             }
             shared.completed.fetch_add(1, Ordering::AcqRel);
         }));
     }
 
-    pub fn join_nothrow(&mut self) -> Option<String> {
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
-        self.shared.first_error.lock().unwrap().clone()
-    }
-
     pub fn join(&mut self) -> Result<(), String> {
-        match self.join_nothrow() {
-            Some(err) => Err(err),
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+        match self.shared.first_error.lock().unwrap().take() {
+            Some(msg) => Err(msg),
             None => Ok(()),
         }
     }
@@ -144,10 +129,10 @@ impl TaskScope {
 impl Drop for TaskScope {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.shared.cancel_all();
+            self.cancel();
         }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
         }
     }
 }

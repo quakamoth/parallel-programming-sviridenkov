@@ -1,7 +1,4 @@
-use pp_lab::{
-    run_bench_scenario, run_cancel_scenario, run_channel_scenario, run_pipeline_scenario,
-    run_scope_scenario,
-};
+use pp_lab::{bench_pipeline, check_channel, check_scope, run_cancel, run_pipeline};
 use std::process::ExitCode;
 
 fn usage() {
@@ -18,81 +15,98 @@ fn usage() {
 }
 
 fn parse<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
-    text.parse::<T>().map_err(|_| {
-        format!("аргумент {what}: ожидалось целое неотрицательное число, получено {text:?}")
-    })
+    text.parse::<T>()
+        .map_err(|_| format!("аргумент {what}: ожидалось целое число, получено {text:?}"))
 }
 
-fn require_count(actual: usize, expected: usize, usage_str: &str) -> Result<(), String> {
+fn need(actual: usize, expected: usize, usage_str: &str) -> Result<(), String> {
     if actual != expected {
         return Err(format!("использование: {usage_str}"));
     }
     Ok(())
 }
 
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
 fn run(args: &[String]) -> Result<(), String> {
-    let Some(command) = args.first().map(String::as_str) else {
+    let Some(cmd) = args.first().map(String::as_str) else {
         usage();
         return Err("не указана команда".into());
     };
     let rest = &args[1..];
 
-    match command {
+    match cmd {
         "info" => {
-            require_count(args.len(), 1, "info")?;
+            need(args.len(), 1, "info")?;
             println!(r#"{{"lab":12,"language":"Rust","edition":"2024","cancellation":"CancelToken"}}"#);
         }
         "channel" => {
-            require_count(args.len(), 5, "channel <cap> <items> <senders> <receivers>")?;
-            let cap = parse(&rest[0], "cap")?;
-            let items = parse(&rest[1], "items")?;
-            let senders = parse(&rest[2], "senders")?;
-            let receivers = parse(&rest[3], "receivers")?;
+            need(args.len(), 5, "channel <cap> <items> <senders> <receivers>")?;
+            let r = check_channel(
+                parse(&rest[0], "cap")?,
+                parse(&rest[1], "items")?,
+                parse(&rest[2], "senders")?,
+                parse(&rest[3], "receivers")?,
+            )?;
             println!(
-                "{}",
-                run_channel_scenario(cap, items, senders, receivers)?.json()
+                r#"{{"sent":{},"received":{},"sum":{},"expected_sum":{},"xor":{},"expected_xor":{},"send_blocks":{},"send_after_close_refused":{},"receive_after_close_drains":{}}}"#,
+                r.sent, r.received, r.sum, r.expected_sum, r.xor_value, r.expected_xor,
+                r.send_blocks, r.send_after_close_refused, r.receive_after_close_drains
             );
         }
-        "pipeline" => {
-            require_count(args.len(), 4, "pipeline <items> <stages> <cap>")?;
-            let items = parse(&rest[0], "items")?;
-            let stages = parse(&rest[1], "stages")?;
-            let cap = parse(&rest[2], "cap")?;
-            println!("{}", run_pipeline_scenario(items, stages, cap)?.json());
+        "pipeline" | "stress" => {
+            let (items, stages, cap) = if cmd == "stress" {
+                need(args.len(), 3, "stress <items> <stages>")?;
+                (parse(&rest[0], "items")?, parse(&rest[1], "stages")?, 8usize)
+            } else {
+                need(args.len(), 4, "pipeline <items> <stages> <cap>")?;
+                (parse(&rest[0], "items")?, parse(&rest[1], "stages")?, parse(&rest[2], "cap")?)
+            };
+            let r = run_pipeline(items, stages, cap)?;
+            println!(
+                r#"{{"items":{},"stages":{},"checksum":{},"expected":{},"received":{}}}"#,
+                r.items, r.stages, r.checksum, r.expected, r.received
+            );
         }
         "cancel" => {
-            require_count(args.len(), 3, "cancel <stages> <hold_ms>")?;
-            let stages = parse(&rest[0], "stages")?;
-            let hold_ms = parse(&rest[1], "hold_ms")?;
-            println!("{}", run_cancel_scenario(stages, hold_ms)?.json());
+            need(args.len(), 3, "cancel <stages> <hold_ms>")?;
+            let r = run_cancel(parse(&rest[0], "stages")?, parse(&rest[1], "hold_ms")?)?;
+            println!(
+                r#"{{"elapsed_ms":{:.3},"processed":{},"spawned":{},"completed":{},"all_joined":{}}}"#,
+                r.elapsed_ms, r.processed, r.spawned, r.completed, r.all_joined
+            );
         }
         "scope" => {
             if !(2..=3).contains(&args.len()) {
                 return Err("использование: scope <children> [fail]".into());
             }
-            let children = parse(&rest[0], "children")?;
             let fail = if rest.len() == 2 {
                 if rest[1] != "fail" {
-                    return Err("ожидался необязательный флаг fail".into());
+                    return Err("ожидался флаг fail".into());
                 }
                 true
             } else {
                 false
             };
-            println!("{}", run_scope_scenario(children, fail)?.json());
-        }
-        "stress" => {
-            require_count(args.len(), 3, "stress <items> <stages>")?;
-            let items = parse(&rest[0], "items")?;
-            let stages = parse(&rest[1], "stages")?;
-            println!("{}", run_pipeline_scenario(items, stages, 8)?.json());
+            let r = check_scope(parse(&rest[0], "children")?, fail)?;
+            println!(
+                r#"{{"spawned":{},"completed":{},"error_propagated":{},"message":"{}"}}"#,
+                r.spawned, r.completed, r.error_propagated, escape_json(&r.message)
+            );
         }
         "bench" => {
-            require_count(args.len(), 4, "bench <items> <stages> <cap>")?;
-            let items = parse(&rest[0], "items")?;
-            let stages = parse(&rest[1], "stages")?;
-            let cap = parse(&rest[2], "cap")?;
-            println!("{}", run_bench_scenario(items, stages, cap)?.json());
+            need(args.len(), 4, "bench <items> <stages> <cap>")?;
+            let r = bench_pipeline(
+                parse(&rest[0], "items")?,
+                parse(&rest[1], "stages")?,
+                parse(&rest[2], "cap")?,
+            )?;
+            println!(
+                r#"{{"items":{},"seconds":{:.6},"items_per_sec":{:.6},"correct":{}}}"#,
+                r.items, r.seconds, r.items_per_sec, r.correct
+            );
         }
         other => {
             usage();

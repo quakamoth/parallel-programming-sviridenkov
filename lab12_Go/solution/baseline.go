@@ -5,11 +5,10 @@ import (
 	"time"
 )
 
-// BaselineBuiltinPipeline — эталон конвейера на встроенных каналах Go для сравнения.
 func BaselineBuiltinPipeline(items uint64, stages, cap int) (uint64, uint64, float64) {
 	t0 := time.Now()
 	channels := make([]chan uint64, stages+1)
-	for i := 0; i <= stages; i++ {
+	for i := range channels {
 		channels[i] = make(chan uint64, cap)
 	}
 
@@ -24,10 +23,9 @@ func BaselineBuiltinPipeline(items uint64, stages, cap int) (uint64, uint64, flo
 		close(channels[0])
 	}()
 
-	for s := 0; s < stages; s++ {
+	for s := range stages {
 		stage := s
-		inCh := channels[s]
-		outCh := channels[s+1]
+		inCh, outCh := channels[s], channels[s+1]
 		go func() {
 			defer wg.Done()
 			for v := range inCh {
@@ -37,8 +35,7 @@ func BaselineBuiltinPipeline(items uint64, stages, cap int) (uint64, uint64, flo
 		}()
 	}
 
-	var checksum uint64
-	var received uint64
+	var checksum, received uint64
 	for v := range channels[stages] {
 		checksum += v
 		received++

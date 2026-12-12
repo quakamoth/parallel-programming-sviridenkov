@@ -1,22 +1,24 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 
-struct ChannelInner<T> {
+enum Rendezvous<T> {
+    Idle,
+    Offered { value: T, waiter: bool },
+    Taken,
+}
+
+struct Inner<T> {
     buffer: VecDeque<T>,
     closed: bool,
     waiting_senders: usize,
     waiting_receivers: usize,
     send_blocks: usize,
-    rendezvous_active: bool,
-    rendezvous_taken: bool,
-    rendezvous_item: Option<T>,
+    rv: Rendezvous<T>,
 }
 
-/// Ограниченный многопоточный канал на мьютексе и двух условных переменных.
-/// Поддерживает capacity == 0 (рандеву) и capacity >= 1.
 pub struct BoundedChannel<T> {
     capacity: usize,
-    inner: Mutex<ChannelInner<T>>,
+    inner: Mutex<Inner<T>>,
     not_empty: Condvar,
     not_full: Condvar,
 }
@@ -25,15 +27,13 @@ impl<T> BoundedChannel<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            inner: Mutex::new(ChannelInner {
+            inner: Mutex::new(Inner {
                 buffer: VecDeque::with_capacity(capacity),
                 closed: false,
                 waiting_senders: 0,
                 waiting_receivers: 0,
                 send_blocks: 0,
-                rendezvous_active: false,
-                rendezvous_taken: false,
-                rendezvous_item: None,
+                rv: Rendezvous::Idle,
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
@@ -45,130 +45,133 @@ impl<T> BoundedChannel<T> {
     }
 
     pub fn send(&self, value: T) -> bool {
-        let mut guard = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         if self.capacity == 0 {
-            while guard.rendezvous_active && !guard.closed {
-                guard.waiting_senders += 1;
-                guard = self.not_full.wait(guard).unwrap();
-                guard.waiting_senders -= 1;
+            while !matches!(g.rv, Rendezvous::Idle) && !g.closed {
+                g.waiting_senders += 1;
+                g = self.not_full.wait(g).unwrap();
+                g.waiting_senders -= 1;
             }
-            if guard.closed {
+            if g.closed {
                 return false;
             }
-            guard.rendezvous_active = true;
-            guard.rendezvous_taken = false;
-            guard.rendezvous_item = Some(value);
-            guard.send_blocks += 1;
-            if guard.waiting_receivers > 0 {
+            g.rv = Rendezvous::Offered {
+                value,
+                waiter: true,
+            };
+            g.send_blocks += 1;
+            if g.waiting_receivers > 0 {
                 self.not_empty.notify_one();
             }
-            while !guard.rendezvous_taken && !guard.closed {
-                guard.waiting_senders += 1;
-                guard = self.not_full.wait(guard).unwrap();
-                guard.waiting_senders -= 1;
+            while matches!(g.rv, Rendezvous::Offered { .. }) && !g.closed {
+                g.waiting_senders += 1;
+                g = self.not_full.wait(g).unwrap();
+                g.waiting_senders -= 1;
             }
-            let delivered = guard.rendezvous_taken;
-            guard.rendezvous_item = None;
-            guard.rendezvous_active = false;
-            guard.rendezvous_taken = false;
-            if guard.waiting_senders > 0 {
+            let delivered = matches!(
+                std::mem::replace(&mut g.rv, Rendezvous::Idle),
+                Rendezvous::Taken
+            );
+            if g.waiting_senders > 0 {
                 self.not_full.notify_one();
             }
             return delivered;
         }
 
-        while guard.buffer.len() == self.capacity && !guard.closed {
-            guard.send_blocks += 1;
-            guard.waiting_senders += 1;
-            guard = self.not_full.wait(guard).unwrap();
-            guard.waiting_senders -= 1;
+        while g.buffer.len() == self.capacity && !g.closed {
+            g.send_blocks += 1;
+            g.waiting_senders += 1;
+            g = self.not_full.wait(g).unwrap();
+            g.waiting_senders -= 1;
         }
-        if guard.closed {
+        if g.closed {
             return false;
         }
-        guard.buffer.push_back(value);
-        if guard.waiting_receivers > 0 {
+        g.buffer.push_back(value);
+        if g.waiting_receivers > 0 {
             self.not_empty.notify_one();
         }
         true
     }
 
     pub fn try_send(&self, value: T) -> bool {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.closed {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
             return false;
         }
         if self.capacity == 0 {
-            if guard.rendezvous_active || guard.waiting_receivers == 0 {
+            if !matches!(g.rv, Rendezvous::Idle) || g.waiting_receivers == 0 {
                 return false;
             }
-            guard.rendezvous_active = true;
-            guard.rendezvous_taken = false;
-            guard.rendezvous_item = Some(value);
+            g.rv = Rendezvous::Offered {
+                value,
+                waiter: false,
+            };
             self.not_empty.notify_one();
             return true;
         }
-        if guard.buffer.len() == self.capacity {
+        if g.buffer.len() == self.capacity {
             return false;
         }
-        guard.buffer.push_back(value);
-        if guard.waiting_receivers > 0 {
+        g.buffer.push_back(value);
+        if g.waiting_receivers > 0 {
             self.not_empty.notify_one();
         }
         true
     }
 
     pub fn receive(&self) -> Option<T> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         if self.capacity == 0 {
-            while guard.rendezvous_item.is_none() && !guard.closed {
-                guard.waiting_receivers += 1;
-                guard = self.not_empty.wait(guard).unwrap();
-                guard.waiting_receivers -= 1;
+            while !matches!(g.rv, Rendezvous::Offered { .. }) && !g.closed {
+                g.waiting_receivers += 1;
+                g = self.not_empty.wait(g).unwrap();
+                g.waiting_receivers -= 1;
             }
-            if let Some(val) = guard.rendezvous_item.take() {
-                guard.rendezvous_taken = true;
-                self.not_full.notify_all();
-                return Some(val);
-            }
-            return None;
+            return self.pop_locked(&mut g);
         }
 
-        while guard.buffer.is_empty() && !guard.closed {
-            guard.waiting_receivers += 1;
-            guard = self.not_empty.wait(guard).unwrap();
-            guard.waiting_receivers -= 1;
+        while g.buffer.is_empty() && !g.closed {
+            g.waiting_receivers += 1;
+            g = self.not_empty.wait(g).unwrap();
+            g.waiting_receivers -= 1;
         }
-        // Сначала проверяем наличие данных, и только потом признак закрытия.
-        if let Some(val) = guard.buffer.pop_front() {
-            if guard.waiting_senders > 0 {
-                self.not_full.notify_one();
-            }
-            return Some(val);
-        }
-        None
+        // Дренируем остаток буфера до проверки closed.
+        self.pop_locked(&mut g)
     }
 
     pub fn try_receive(&self) -> Option<T> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        self.pop_locked(&mut g)
+    }
+
+    fn pop_locked(&self, g: &mut Inner<T>) -> Option<T> {
         if self.capacity == 0 {
-            if let Some(val) = guard.rendezvous_item.take() {
-                guard.rendezvous_taken = true;
-                self.not_full.notify_all();
-                return Some(val);
+            if !matches!(g.rv, Rendezvous::Offered { .. }) {
+                return None;
+            }
+            let prev = std::mem::replace(&mut g.rv, Rendezvous::Idle);
+            if let Rendezvous::Offered { value, waiter } = prev {
+                if waiter {
+                    g.rv = Rendezvous::Taken;
+                    self.not_full.notify_all();
+                } else if g.waiting_senders > 0 {
+                    self.not_full.notify_one();
+                }
+                return Some(value);
             }
             return None;
         }
-        let val = guard.buffer.pop_front();
-        if val.is_some() && guard.waiting_senders > 0 {
+        let item = g.buffer.pop_front()?;
+        if g.waiting_senders > 0 {
             self.not_full.notify_one();
         }
-        val
+        Some(item)
     }
 
     pub fn close(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        guard.closed = true;
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
@@ -179,9 +182,5 @@ impl<T> BoundedChannel<T> {
 
     pub fn is_closed(&self) -> bool {
         self.inner.lock().unwrap().closed
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().buffer.len()
     }
 }
