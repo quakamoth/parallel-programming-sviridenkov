@@ -7,15 +7,12 @@ import (
 
 func TestPromiseAllWaitersAndLateComer(t *testing.T) {
 	for _, waiters := range []int{0, 1, 2, 8, 32} {
-		rep, err := RunFutureScenario(waiters)
+		r, err := CheckFuturePromise(waiters)
 		if err != nil {
 			t.Fatalf("waiters=%d: %v", waiters, err)
 		}
-		if rep.Waiters != waiters || rep.ExpectedWaiters != waiters {
-			t.Fatalf("ожидалось %d получателей, получено %d", waiters, rep.Waiters)
-		}
-		if !rep.AllGotValue || !rep.SecondSetRefused || !rep.ErrorPropagated {
-			t.Fatalf("неожиданный отчёт для waiters=%d: %+v", waiters, rep)
+		if r.Waiters != waiters || !r.AllGotValue || !r.SecondSetRefused || !r.ErrorPropagated {
+			t.Fatalf("waiters=%d: %+v", waiters, r)
 		}
 	}
 }
@@ -26,76 +23,54 @@ func TestPromiseSecondErrorRefused(t *testing.T) {
 		t.Fatalf("SetError: %v", err)
 	}
 	if !errors.Is(p.SetError(errors.New("second")), ErrPromiseAlreadySatisfied) {
-		t.Fatal("повторная установка ошибки должна быть отвергнута")
+		t.Fatal("second SetError must fail")
 	}
 	if !errors.Is(p.SetValue(1), ErrPromiseAlreadySatisfied) {
-		t.Fatal("установка значения после ошибки должна быть отвергнута")
+		t.Fatal("SetValue after SetError must fail")
 	}
-	_, err := f.Get()
-	if err == nil || err.Error() != "first" {
-		t.Fatalf("ожидалась ошибка first, получено %v", err)
+	if _, err := f.Get(); err == nil || err.Error() != "first" {
+		t.Fatalf("expected 'first', got %v", err)
 	}
 }
 
-func TestChainDepths(t *testing.T) {
+func TestChainAndErrorDepths(t *testing.T) {
 	for _, depth := range []uint64{0, 1, 2, 10, 500, 2000} {
-		rep := RunChainScenario(depth)
-		if rep.Result != depth || rep.Expected != depth {
-			t.Fatalf("depth=%d: получено %d", depth, rep.Result)
+		if r := MeasureChain(depth); r.Result != depth {
+			t.Fatalf("depth=%d: got %d", depth, r.Result)
 		}
 	}
-}
-
-func TestErrorChainPropagation(t *testing.T) {
 	for _, depth := range []uint64{0, 1, 10, 200} {
-		rep := RunErrorScenario(depth)
-		if !rep.Propagated || rep.Message != "error at chain bottom" {
-			t.Fatalf("depth=%d: %+v", depth, rep)
+		if r := CheckErrorChain(depth); !r.Propagated || r.Message != "error at chain bottom" {
+			t.Fatalf("depth=%d: %+v", depth, r)
 		}
 	}
 }
 
-func TestParallelLimiterAndSum(t *testing.T) {
-	rep4k, err := RunParallelScenario(4000, 4)
+func TestParallelAndBench(t *testing.T) {
+	r, err := RunParallelTasks(4000, 4)
 	if err != nil {
-		t.Fatalf("RunParallelScenario: %v", err)
+		t.Fatalf("RunParallelTasks: %v", err)
 	}
-	const want4k uint64 = 13606829499882125121
-	if rep4k.Sum != want4k || rep4k.Expected != want4k {
-		t.Fatalf("неверная сумма: got=%d want=%d", rep4k.Sum, want4k)
-	}
-	if rep4k.PeakConcurrency <= 1 || rep4k.PeakConcurrency > 4 {
-		t.Fatalf("неожиданная одновременность: %d", rep4k.PeakConcurrency)
+	if r.Sum != 13606829499882125121 || r.PeakConcurrency <= 1 || r.PeakConcurrency > 4 {
+		t.Fatalf("unexpected parallel result: %+v", r)
 	}
 
 	for _, threads := range []int{1, 2, 4, 8} {
-		rep, err := RunParallelScenario(1000, threads)
-		if err != nil {
-			t.Fatalf("threads=%d: %v", threads, err)
-		}
-		if rep.Sum != rep.Expected {
-			t.Fatalf("threads=%d: sum != expected", threads)
-		}
-		if rep.PeakConcurrency < 1 || rep.PeakConcurrency > threads {
-			t.Fatalf("threads=%d: peak=%d", threads, rep.PeakConcurrency)
+		p, err := RunParallelTasks(1000, threads)
+		if err != nil || p.Sum != p.Expected || p.PeakConcurrency < 1 || p.PeakConcurrency > threads {
+			t.Fatalf("threads=%d: %+v err=%v", threads, p, err)
 		}
 	}
 
-	empty, err := RunParallelScenario(0, 4)
-	if err != nil || empty.Sum != 0 || empty.PeakConcurrency != 0 {
-		t.Fatalf("пустой запуск: %+v, err=%v", empty, err)
+	if empty, err := RunParallelTasks(0, 4); err != nil || empty.Sum != 0 || empty.PeakConcurrency != 0 {
+		t.Fatalf("empty run: %+v err=%v", empty, err)
 	}
-	if _, err := RunParallelScenario(10, 0); err == nil {
-		t.Fatal("threads=0 должен отвергаться")
+	if _, err := RunParallelTasks(10, 0); err == nil {
+		t.Fatal("threads=0 must error")
 	}
-}
 
-func TestBenchScenario(t *testing.T) {
-	rep, err := RunBenchScenario(1000, 4)
-	if err != nil {
-		t.Fatalf("RunBenchScenario: %v", err)
-	}
-	if !rep.Correct || rep.Seconds <= 0 || rep.TasksPerSec <= 0 {
-		t.Fatalf("некорректный отчёт bench: %+v", rep)
+	b, err := BenchExecutor(1000, 4)
+	if err != nil || !b.Correct || b.Seconds <= 0 || b.TasksPerSec <= 0 {
+		t.Fatalf("bench: %+v err=%v", b, err)
 	}
 }

@@ -1,6 +1,5 @@
 use pp_lab::{
-    run_bench_scenario, run_chain_scenario, run_error_scenario, run_future_scenario,
-    run_parallel_scenario,
+    bench_executor, check_error_chain, check_future_promise, measure_chain, run_parallel_tasks,
 };
 use std::process::ExitCode;
 
@@ -18,56 +17,74 @@ fn usage() {
 }
 
 fn parse<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
-    text.parse::<T>().map_err(|_| {
-        format!("аргумент {what}: ожидалось целое неотрицательное число, получено {text:?}")
-    })
+    text.parse::<T>()
+        .map_err(|_| format!("аргумент {what}: ожидалось целое число, получено {text:?}"))
 }
 
-fn require_count(actual: usize, expected: usize, usage_str: &str) -> Result<(), String> {
+fn need(actual: usize, expected: usize, usage_str: &str) -> Result<(), String> {
     if actual != expected {
         return Err(format!("использование: {usage_str}"));
     }
     Ok(())
 }
 
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
 fn run(args: &[String]) -> Result<(), String> {
-    let Some(command) = args.first().map(String::as_str) else {
+    let Some(cmd) = args.first().map(String::as_str) else {
         usage();
         return Err("не указана команда".into());
     };
     let rest = &args[1..];
 
-    match command {
+    match cmd {
         "info" => {
-            require_count(args.len(), 1, "info")?;
+            need(args.len(), 1, "info")?;
             println!(r#"{{"lab":11,"language":"Rust","edition":"2024","model":"Future/Waker"}}"#);
         }
         "future" => {
-            require_count(args.len(), 2, "future <waiters>")?;
-            let waiters = parse(&rest[0], "waiters")?;
-            println!("{}", run_future_scenario(waiters)?.json());
+            need(args.len(), 2, "future <waiters>")?;
+            let r = check_future_promise(parse(&rest[0], "waiters")?)?;
+            println!(
+                r#"{{"waiters":{},"expected_waiters":{},"all_got_value":{},"second_set_refused":{},"error_propagated":{}}}"#,
+                r.waiters, r.expected_waiters, r.all_got_value, r.second_set_refused, r.error_propagated
+            );
         }
         "chain" => {
-            require_count(args.len(), 2, "chain <depth>")?;
-            let depth = parse(&rest[0], "depth")?;
-            println!("{}", run_chain_scenario(depth).json());
+            need(args.len(), 2, "chain <depth>")?;
+            let r = measure_chain(parse(&rest[0], "depth")?);
+            println!(
+                r#"{{"result":{},"expected":{},"depth":{},"seconds":{:.6}}}"#,
+                r.result, r.expected, r.depth, r.seconds
+            );
         }
         "parallel" | "stress" => {
-            require_count(args.len(), 3, &format!("{command} <tasks> <threads>"))?;
-            let tasks = parse(&rest[0], "tasks")?;
-            let threads = parse(&rest[1], "threads")?;
-            println!("{}", run_parallel_scenario(tasks, threads)?.json());
+            need(args.len(), 3, &format!("{cmd} <tasks> <threads>"))?;
+            let r = run_parallel_tasks(parse(&rest[0], "tasks")?, parse(&rest[1], "threads")?)?;
+            println!(
+                r#"{{"sum":{},"expected":{},"tasks":{},"peak_concurrency":{},"threads":{},"seconds":{:.6}}}"#,
+                r.sum, r.expected, r.tasks, r.peak_concurrency, r.threads, r.seconds
+            );
         }
         "error" => {
-            require_count(args.len(), 2, "error <depth>")?;
-            let depth = parse(&rest[0], "depth")?;
-            println!("{}", run_error_scenario(depth).json());
+            need(args.len(), 2, "error <depth>")?;
+            let r = check_error_chain(parse(&rest[0], "depth")?);
+            println!(
+                r#"{{"propagated":{},"depth":{},"message":"{}"}}"#,
+                r.propagated,
+                r.depth,
+                escape_json(&r.message)
+            );
         }
         "bench" => {
-            require_count(args.len(), 3, "bench <tasks> <threads>")?;
-            let tasks = parse(&rest[0], "tasks")?;
-            let threads = parse(&rest[1], "threads")?;
-            println!("{}", run_bench_scenario(tasks, threads)?.json());
+            need(args.len(), 3, "bench <tasks> <threads>")?;
+            let r = bench_executor(parse(&rest[0], "tasks")?, parse(&rest[1], "threads")?)?;
+            println!(
+                r#"{{"tasks":{},"seconds":{:.6},"tasks_per_sec":{:.6},"correct":{}}}"#,
+                r.tasks, r.seconds, r.tasks_per_sec, r.correct
+            );
         }
         other => {
             usage();

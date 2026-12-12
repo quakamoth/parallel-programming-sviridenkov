@@ -14,53 +14,49 @@ pub enum FutureError {
 impl fmt::Display for FutureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FutureError::AlreadySatisfied => write!(f, "повторная установка результата в promise"),
-            FutureError::BrokenPromise => write!(f, "обещание уничтожено без результата"),
-            FutureError::Failed(msg) => write!(f, "{msg}"),
+            FutureError::AlreadySatisfied => f.write_str("promise already satisfied"),
+            FutureError::BrokenPromise => f.write_str("broken promise"),
+            FutureError::Failed(msg) => f.write_str(msg),
         }
     }
 }
 
 impl std::error::Error for FutureError {}
 
-struct SharedInner<T> {
+struct Inner<T> {
     result: Option<Result<T, FutureError>>,
     wakers: Vec<Waker>,
-    waiting_threads: usize,
 }
 
-struct SharedState<T> {
-    inner: Mutex<SharedInner<T>>,
+struct Shared<T> {
+    inner: Mutex<Inner<T>>,
     cv: Condvar,
 }
 
-/// Пишущая сторона пары promise/future. Может быть выполнена ровно один раз.
 pub struct Promise<T> {
-    state: Arc<SharedState<T>>,
-    satisfied: bool,
+    shared: Arc<Shared<T>>,
+    done: bool,
 }
 
-/// Читающая сторона пары promise/future. Поддерживает многократное блокирующее и async-ожидание.
 #[derive(Clone)]
 pub struct SharedFuture<T> {
-    state: Arc<SharedState<T>>,
+    shared: Arc<Shared<T>>,
 }
 
 pub fn promise_pair<T>() -> (Promise<T>, SharedFuture<T>) {
-        let state = Arc::new(SharedState {
-            inner: Mutex::new(SharedInner {
-                result: None,
-                wakers: Vec::new(),
-                waiting_threads: 0,
-            }),
-            cv: Condvar::new(),
-        });
+    let shared = Arc::new(Shared {
+        inner: Mutex::new(Inner {
+            result: None,
+            wakers: Vec::new(),
+        }),
+        cv: Condvar::new(),
+    });
     (
         Promise {
-            state: Arc::clone(&state),
-            satisfied: false,
+            shared: Arc::clone(&shared),
+            done: false,
         },
-        SharedFuture { state },
+        SharedFuture { shared },
     )
 }
 
@@ -74,22 +70,18 @@ impl<T> Promise<T> {
     }
 
     fn finish(&mut self, outcome: Result<T, FutureError>) -> Result<(), FutureError> {
-        let (wakers, has_waiters) = {
-            let mut guard = self.state.inner.lock().unwrap();
+        let wakers = {
+            let mut guard = self.shared.inner.lock().unwrap();
+            self.done = true;
             if guard.result.is_some() {
-                self.satisfied = true;
                 return Err(FutureError::AlreadySatisfied);
             }
             guard.result = Some(outcome);
-            self.satisfied = true;
-            let has_waiters = guard.waiting_threads > 0;
-            (std::mem::take(&mut guard.wakers), has_waiters)
+            std::mem::take(&mut guard.wakers)
         };
-        if has_waiters {
-            self.state.cv.notify_all();
-        }
-        for waker in wakers {
-            waker.wake();
+        self.shared.cv.notify_all();
+        for w in wakers {
+            w.wake();
         }
         Ok(())
     }
@@ -97,7 +89,7 @@ impl<T> Promise<T> {
 
 impl<T> Drop for Promise<T> {
     fn drop(&mut self) {
-        if !self.satisfied {
+        if !self.done {
             let _ = self.finish(Err(FutureError::BrokenPromise));
         }
     }
@@ -105,17 +97,13 @@ impl<T> Drop for Promise<T> {
 
 impl<T: Clone> SharedFuture<T> {
     pub fn is_ready(&self) -> bool {
-        self.state.inner.lock().unwrap().result.is_some()
+        self.shared.inner.lock().unwrap().result.is_some()
     }
 
     pub fn get(&self) -> Result<T, FutureError> {
-        let mut guard = self.state.inner.lock().unwrap();
-        if guard.result.is_none() {
-            guard.waiting_threads += 1;
-            while guard.result.is_none() {
-                guard = self.state.cv.wait(guard).unwrap();
-            }
-            guard.waiting_threads -= 1;
+        let mut guard = self.shared.inner.lock().unwrap();
+        while guard.result.is_none() {
+            guard = self.shared.cv.wait(guard).unwrap();
         }
         guard.result.as_ref().unwrap().clone()
     }
@@ -125,13 +113,12 @@ impl<T: Clone> Future for SharedFuture<T> {
     type Output = Result<T, FutureError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.state.inner.lock().unwrap();
+        let mut guard = self.shared.inner.lock().unwrap();
         if let Some(ref res) = guard.result {
             return Poll::Ready(res.clone());
         }
-        let new_waker = cx.waker();
-        if !guard.wakers.iter().any(|w| w.will_wake(new_waker)) {
-            guard.wakers.push(new_waker.clone());
+        if !guard.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+            guard.wakers.push(cx.waker().clone());
         }
         Poll::Pending
     }

@@ -2,157 +2,96 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
-#include <sstream>
+#include <stdexcept>
 
 namespace pp {
 namespace {
 
-constexpr std::uint64_t kGolden = 0x9E3779B97F4A7C15ULL;
-constexpr std::uint64_t kMix1 = 0xBF58476D1CE4E5B9ULL;
-constexpr std::uint64_t kMix2 = 0x94D049BB133111EBULL;
-
-std::string json_escape(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (unsigned char ch : input) {
-        switch (ch) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (ch < 0x20) {
-                    char buf[7];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-                    out += buf;
-                } else {
-                    out += static_cast<char>(ch);
-                }
-                break;
-        }
+void record_peak(std::atomic<std::size_t>& peak, std::size_t current) noexcept {
+    std::size_t seen = peak.load(std::memory_order_relaxed);
+    while (current > seen &&
+           !peak.compare_exchange_weak(seen, current, std::memory_order_acq_rel,
+                                       std::memory_order_relaxed)) {
     }
-    return out;
 }
 
-std::string format_fixed(double value) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.6f", value);
-    return std::string(buf);
+Task<std::uint64_t> work_task(std::uint64_t index,
+                              std::atomic<std::size_t>* active,
+                              std::atomic<std::size_t>* peak) {
+    if (active && peak) {
+        record_peak(*peak, active->fetch_add(1, std::memory_order_acq_rel) + 1);
+    }
+    const std::uint64_t res = mix64_task(index);
+    if (active) {
+        active->fetch_sub(1, std::memory_order_release);
+    }
+    co_return res;
 }
 
-struct ConcurrencyTracker {
-    alignas(64) std::atomic<std::size_t> active{0};
-    alignas(64) std::atomic<std::size_t> peak{0};
-
-    void enter() noexcept {
-        const std::size_t current = active.fetch_add(1, std::memory_order_acq_rel) + 1;
-        std::size_t observed = peak.load(std::memory_order_relaxed);
-        while (current > observed &&
-               !peak.compare_exchange_weak(observed, current,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_relaxed)) {
-        }
-    }
-
-    void leave() noexcept {
-        active.fetch_sub(1, std::memory_order_release);
-    }
-};
-
-Task<std::uint64_t> parallel_work_task(std::uint64_t index, ConcurrencyTracker& tracker) {
-    tracker.enter();
-    const std::uint64_t result = splitmix64_task(index);
-    tracker.leave();
-    co_return result;
-}
-
-std::pair<std::uint64_t, std::size_t> execute_parallel_batch(std::uint64_t tasks,
-                                                             std::size_t threads) {
+std::pair<std::uint64_t, std::size_t> execute_batch(std::uint64_t tasks,
+                                                    std::size_t threads,
+                                                    bool track_peak) {
     if (threads == 0 || threads > kMaxThreads) {
-        throw std::invalid_argument("threads должно быть от 1 до 256");
+        throw std::invalid_argument("threads must be in [1, 256]");
     }
     if (tasks == 0) {
         return {0, 0};
     }
 
     CoroutineExecutor executor(threads);
-    ConcurrencyTracker tracker;
+    alignas(64) std::atomic<std::size_t> active{0};
+    alignas(64) std::atomic<std::size_t> peak{0};
+
     std::vector<Task<std::uint64_t>> coros;
     coros.reserve(static_cast<std::size_t>(tasks));
-
-    // Сначала создаём все ленивые корутины и одной пачкой ставим их в очередь пула,
-    // и только затем ждём завершения каждой.
+    // Создаём все ленивые корутины и ставим в пул пачкой до первого get(), чтобы не сериализовать.
     for (std::uint64_t i = 1; i <= tasks; ++i) {
-        coros.push_back(parallel_work_task(i, tracker));
+        coros.push_back(work_task(i, track_peak ? &active : nullptr,
+                                  track_peak ? &peak : nullptr));
     }
     auto futures = spawn_batch(executor, coros);
 
     std::uint64_t sum = 0;
-    for (const auto& future : futures) {
-        sum += future.get();
+    for (const auto& f : futures) {
+        sum += f.get();
     }
-    return {sum, tracker.peak.load(std::memory_order_acquire)};
+    return {sum, peak.load(std::memory_order_acquire)};
 }
 
 }  // namespace
 
 CoroutineExecutor::CoroutineExecutor(std::size_t threads) {
     if (threads == 0) {
-        throw std::invalid_argument("число потоков исполнителя должно быть > 0");
+        throw std::invalid_argument("executor needs at least 1 thread");
     }
     workers_.reserve(threads);
     for (std::size_t i = 0; i < threads; ++i) {
-        workers_.emplace_back([this]() { worker_loop(); });
+        workers_.emplace_back([this] { worker_loop(); });
     }
-    std::unique_lock<std::mutex> lock(mutex_);
-    ready_cv_.wait(lock, [this, threads]() { return started_workers_ == threads; });
 }
 
 CoroutineExecutor::~CoroutineExecutor() {
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         stopping_ = true;
     }
     cv_.notify_all();
-    for (auto& worker : workers_) {
-        if (worker.joinable()) {
-            worker.join();
-        }
-    }
 }
 
 void CoroutineExecutor::schedule(std::coroutine_handle<> handle) {
     if (!handle) {
         return;
     }
-    bool should_notify = false;
+    bool wake = false;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (stopping_) {
             return;
         }
         queue_.push_back(handle);
-        should_notify = idle_workers_ > 0;
+        wake = idle_workers_ > 0;
     }
-    if (should_notify) {
+    if (wake) {
         cv_.notify_one();
     }
 }
@@ -161,34 +100,29 @@ void CoroutineExecutor::schedule_batch(std::span<const std::coroutine_handle<>> 
     if (handles.empty()) {
         return;
     }
-    bool should_notify = false;
+    bool wake = false;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (stopping_) {
             return;
         }
-        for (const auto handle : handles) {
-            if (handle) {
-                queue_.push_back(handle);
+        for (auto h : handles) {
+            if (h) {
+                queue_.push_back(h);
             }
         }
-        should_notify = idle_workers_ > 0;
+        wake = idle_workers_ > 0;
     }
-    if (should_notify) {
+    if (wake) {
         cv_.notify_all();
     }
 }
 
 void CoroutineExecutor::worker_loop() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++started_workers_;
-        ready_cv_.notify_all();
-    }
     for (;;) {
-        std::coroutine_handle<> task_handle;
+        std::coroutine_handle<> h;
         {
-            std::unique_lock<std::mutex> lock(mutex_);
+            std::unique_lock lock(mutex_);
             while (!stopping_ && queue_.empty()) {
                 ++idle_workers_;
                 cv_.wait(lock);
@@ -197,22 +131,22 @@ void CoroutineExecutor::worker_loop() {
             if (stopping_ && queue_.empty()) {
                 return;
             }
-            task_handle = queue_.front();
+            h = queue_.front();
             queue_.pop_front();
         }
-        if (task_handle && !task_handle.done()) {
-            task_handle.resume();
+        if (h && !h.done()) {
+            h.resume();
         }
     }
 }
 
-std::uint64_t splitmix64_task(std::uint64_t index) {
+std::uint64_t mix64_task(std::uint64_t index) {
     std::uint64_t state = index;
-    for (int round = 0; round < 64; ++round) {
-        state += kGolden;
+    for (int r = 0; r < 64; ++r) {
+        state += 0x9E3779B97F4A7C15ULL;
         std::uint64_t z = state;
-        z = (z ^ (z >> 30)) * kMix1;
-        z = (z ^ (z >> 27)) * kMix2;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         state = z ^ (z >> 31);
     }
     return state;
@@ -221,7 +155,7 @@ std::uint64_t splitmix64_task(std::uint64_t index) {
 std::uint64_t expected_parallel_sum(std::uint64_t tasks) {
     std::uint64_t sum = 0;
     for (std::uint64_t i = 1; i <= tasks; ++i) {
-        sum += splitmix64_task(i);
+        sum += mix64_task(i);
     }
     return sum;
 }
@@ -230,233 +164,123 @@ Task<std::uint64_t> build_chain(std::size_t depth) {
     if (depth == 0) {
         co_return 0;
     }
-    const std::uint64_t inner = co_await build_chain(depth - 1);
-    co_return inner + 1;
+    co_return (co_await build_chain(depth - 1)) + 1;
 }
 
 Task<std::uint64_t> build_error_chain(std::size_t depth, std::string message) {
     if (depth == 0) {
         throw std::runtime_error(message);
     }
-    const std::uint64_t inner = co_await build_error_chain(depth - 1, std::move(message));
-    co_return inner + 1;
+    co_return (co_await build_error_chain(depth - 1, std::move(message))) + 1;
 }
 
-std::string FutureReport::json() const {
-    std::ostringstream oss;
-    oss << "{\"waiters\":" << waiters
-        << ",\"expected_waiters\":" << expected_waiters
-        << ",\"all_got_value\":" << (all_got_value ? "true" : "false")
-        << ",\"second_set_refused\":" << (second_set_refused ? "true" : "false")
-        << ",\"error_propagated\":" << (error_propagated ? "true" : "false")
-        << "}";
-    return oss.str();
-}
-
-std::string ChainReport::json() const {
-    std::ostringstream oss;
-    oss << "{\"result\":" << result
-        << ",\"expected\":" << expected
-        << ",\"depth\":" << depth
-        << ",\"seconds\":" << format_fixed(seconds)
-        << "}";
-    return oss.str();
-}
-
-std::string ParallelReport::json() const {
-    std::ostringstream oss;
-    oss << "{\"sum\":" << sum
-        << ",\"expected\":" << expected
-        << ",\"tasks\":" << tasks
-        << ",\"peak_concurrency\":" << peak_concurrency
-        << ",\"threads\":" << threads
-        << ",\"seconds\":" << format_fixed(seconds)
-        << "}";
-    return oss.str();
-}
-
-std::string ErrorReport::json() const {
-    std::ostringstream oss;
-    oss << "{\"propagated\":" << (propagated ? "true" : "false")
-        << ",\"depth\":" << depth
-        << ",\"message\":\"" << json_escape(message) << "\""
-        << "}";
-    return oss.str();
-}
-
-std::string BenchReport::json() const {
-    std::ostringstream oss;
-    oss << "{\"tasks\":" << tasks
-        << ",\"seconds\":" << format_fixed(seconds)
-        << ",\"tasks_per_sec\":" << format_fixed(tasks_per_sec)
-        << ",\"correct\":" << (correct ? "true" : "false")
-        << "}";
-    return oss.str();
-}
-
-FutureReport run_future_scenario(std::size_t waiters) {
+FutureCheck check_future_promise(std::size_t waiters) {
     if (waiters > 4096) {
-        throw std::invalid_argument("waiters не должен превышать 4096");
+        throw std::invalid_argument("waiters must not exceed 4096");
     }
-    constexpr std::uint64_t kExpectedValue = 0x123456789ABCDEF0ULL;
+    constexpr std::uint64_t kExpected = 0x123456789ABCDEF0ULL;
 
     Promise<std::uint64_t> promise;
-    SharedFuture<std::uint64_t> future = promise.get_future();
+    auto future = promise.get_future();
 
-    std::mutex ready_mutex;
+    std::mutex ready_mu;
     std::condition_variable ready_cv;
-    std::size_t entered{0};
+    std::size_t entered = 0;
 
-    std::vector<std::uint64_t> results(waiters, 0);
-    std::vector<std::thread> threads;
+    std::vector<std::uint64_t> got(waiters, 0);
+    std::vector<std::jthread> threads;
     threads.reserve(waiters);
     for (std::size_t i = 0; i < waiters; ++i) {
-        threads.emplace_back([&, i, f = future]() {
+        threads.emplace_back([&, i, f = future] {
             {
-                std::lock_guard<std::mutex> lock(ready_mutex);
-                ++entered;
-                if (entered == waiters) {
+                std::lock_guard lock(ready_mu);
+                if (++entered == waiters) {
                     ready_cv.notify_one();
                 }
             }
-            results[i] = f.get();
+            got[i] = f.get();
         });
     }
 
     if (waiters > 0) {
-        std::unique_lock<std::mutex> lock(ready_mutex);
-        ready_cv.wait(lock, [&]() { return entered == waiters; });
+        std::unique_lock lock(ready_mu);
+        ready_cv.wait(lock, [&] { return entered == waiters; });
     }
 
-    promise.set_value(kExpectedValue);
-
+    promise.set_value(kExpected);
     bool second_refused = false;
     try {
-        promise.set_value(kExpectedValue + 1);
+        promise.set_value(kExpected + 1);
     } catch (const PromiseAlreadySatisfiedError&) {
         second_refused = true;
     }
 
-    for (auto& t : threads) {
-        t.join();
-    }
+    threads.clear();
 
-    bool all_ok = true;
-    std::size_t got_count = 0;
-    for (std::size_t i = 0; i < waiters; ++i) {
-        if (results[i] == kExpectedValue) {
-            ++got_count;
-        } else {
-            all_ok = false;
-        }
+    std::size_t ok_count = 0;
+    for (auto v : got) {
+        ok_count += (v == kExpected);
     }
-    // Проверяем также опоздавшего ожидающего, пришедшего уже после set_value.
-    if (future.get() != kExpectedValue) {
-        all_ok = false;
-    }
+    const bool all_ok = (ok_count == waiters) && (future.get() == kExpected);
 
-    Promise<std::uint64_t> err_promise;
-    SharedFuture<std::uint64_t> err_future = err_promise.get_future();
-    std::thread err_setter([p = std::move(err_promise)]() mutable {
+    Promise<std::uint64_t> ep;
+    auto ef = ep.get_future();
+    std::jthread err_thread([p = std::move(ep)]() mutable {
         p.set_exception(std::make_exception_ptr(std::runtime_error("promise error")));
     });
 
-    bool error_propagated = false;
+    bool error_ok = false;
     try {
-        (void)err_future.get();
-    } catch (const std::runtime_error& exc) {
-        error_propagated = std::string_view(exc.what()) == "promise error";
+        (void)ef.get();
+    } catch (const std::runtime_error& e) {
+        error_ok = std::string_view(e.what()) == "promise error";
     }
-    err_setter.join();
 
-    return FutureReport{
-        .waiters = got_count,
-        .expected_waiters = waiters,
-        .all_got_value = all_ok,
-        .second_set_refused = second_refused,
-        .error_propagated = error_propagated,
-    };
+    return {waiters, waiters, all_ok, second_refused, error_ok};
 }
 
-ChainReport run_chain_scenario(std::size_t depth) {
+ChainResult measure_chain(std::size_t depth) {
     const auto t0 = std::chrono::steady_clock::now();
-    Task<std::uint64_t> task = build_chain(depth);
-    const std::uint64_t result = task.sync_wait();
-    const auto t1 = std::chrono::steady_clock::now();
-    const double seconds = std::chrono::duration<double>(t1 - t0).count();
-    return ChainReport{
-        .result = result,
-        .expected = static_cast<std::uint64_t>(depth),
-        .depth = depth,
-        .seconds = seconds,
-    };
+    auto task = build_chain(depth);
+    const std::uint64_t res = task.sync_wait();
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return {res, static_cast<std::uint64_t>(depth), depth, sec};
 }
 
-ParallelReport run_parallel_scenario(std::uint64_t tasks, std::size_t threads) {
+ParallelResult run_parallel_tasks(std::uint64_t tasks, std::size_t threads) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto [sum, peak] = execute_parallel_batch(tasks, threads);
-    const auto t1 = std::chrono::steady_clock::now();
-    const double seconds = std::chrono::duration<double>(t1 - t0).count();
-    const std::uint64_t expected = expected_parallel_sum(tasks);
-    return ParallelReport{
-        .sum = sum,
-        .expected = expected,
-        .tasks = tasks,
-        .peak_concurrency = peak,
-        .threads = threads,
-        .seconds = seconds,
-    };
+    const auto [sum, peak] = execute_batch(tasks, threads, true);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return {sum, expected_parallel_sum(tasks), tasks, peak, threads, sec};
 }
 
-ErrorReport run_error_scenario(std::size_t depth) {
-    constexpr const char* kErrorMessage = "error at chain bottom";
-    bool propagated = false;
-    std::string message;
+ErrorCheck check_error_chain(std::size_t depth) {
+    constexpr const char* kMsg = "error at chain bottom";
     try {
-        Task<std::uint64_t> task = build_error_chain(depth, kErrorMessage);
+        auto task = build_error_chain(depth, kMsg);
         (void)task.sync_wait();
-    } catch (const std::exception& exc) {
-        propagated = true;
-        message = exc.what();
+        return {false, depth, ""};
+    } catch (const std::exception& e) {
+        return {std::string_view(e.what()) == kMsg, depth, e.what()};
     }
-    return ErrorReport{
-        .propagated = propagated && (message == kErrorMessage),
-        .depth = depth,
-        .message = std::move(message),
-    };
 }
 
-BenchReport run_bench_scenario(std::uint64_t tasks, std::size_t threads) {
-    if (threads == 0 || threads > kMaxThreads) {
-        throw std::invalid_argument("threads должно быть от 1 до 256");
-    }
+BenchResult bench_executor(std::uint64_t tasks, std::size_t threads) {
     const std::uint64_t expected = expected_parallel_sum(tasks);
+    bool correct = (execute_batch(tasks, threads, false).first == expected);
 
-    // Прогрев
-    const auto [warm_sum, _] = execute_parallel_batch(tasks, threads);
-    bool correct = (warm_sum == expected);
-
-    constexpr int kRuns = 5;
-    std::vector<double> samples;
-    samples.reserve(kRuns);
-    for (int r = 0; r < kRuns; ++r) {
+    double samples[5];
+    for (double& s : samples) {
         const auto t0 = std::chrono::steady_clock::now();
-        const auto [sum, __] = execute_parallel_batch(tasks, threads);
-        const auto t1 = std::chrono::steady_clock::now();
+        const auto [sum, _] = execute_batch(tasks, threads, false);
+        s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (sum != expected) {
             correct = false;
         }
-        samples.push_back(std::chrono::duration<double>(t1 - t0).count());
     }
-    std::sort(samples.begin(), samples.end());
-    const double median = std::max(samples[kRuns / 2], 1e-9);
-    const double tps = static_cast<double>(tasks) / median;
-    return BenchReport{
-        .tasks = tasks,
-        .seconds = median,
-        .tasks_per_sec = tps,
-        .correct = correct,
-    };
+    std::sort(std::begin(samples), std::end(samples));
+    const double median = std::max(samples[2], 1e-9);
+    return {tasks, median, static_cast<double>(tasks) / median, correct};
 }
 
 }  // namespace pp

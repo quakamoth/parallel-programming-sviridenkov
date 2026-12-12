@@ -6,66 +6,61 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 struct QueueState {
-    queue: VecDeque<Arc<Task>>,
+    items: VecDeque<Arc<Task>>,
     stopping: bool,
-    started_workers: usize,
-    idle_workers: usize,
+    idle: usize,
 }
 
-struct SharedQueue {
+struct TaskQueue {
     state: Mutex<QueueState>,
     cv: Condvar,
-    ready_cv: Condvar,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskStatus {
+enum State {
     Idle,
     Queued,
     Running,
-    RunningAndWoken,
-    Completed,
-}
-
-struct TaskInner {
-    future: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    status: TaskStatus,
+    Notified,
+    Done,
 }
 
 struct Task {
-    inner: Mutex<TaskInner>,
-    queue: Arc<SharedQueue>,
+    inner: Mutex<(Option<BoxFuture>, State)>,
+    queue: Arc<TaskQueue>,
 }
 
-impl SharedQueue {
-    fn push_task(&self, task: Arc<Task>) {
-        let should_notify = {
-            let mut guard = self.state.lock().unwrap();
-            if guard.stopping {
+impl TaskQueue {
+    fn push(&self, task: Arc<Task>) {
+        let wake = {
+            let mut q = self.state.lock().unwrap();
+            if q.stopping {
                 return;
             }
-            guard.queue.push_back(task);
-            guard.idle_workers > 0
+            q.items.push_back(task);
+            q.idle > 0
         };
-        if should_notify {
+        if wake {
             self.cv.notify_one();
         }
     }
 
-    fn push_batch(&self, tasks: Vec<Arc<Task>>) {
+    fn push_all(&self, tasks: Vec<Arc<Task>>) {
         if tasks.is_empty() {
             return;
         }
-        let should_notify = {
-            let mut guard = self.state.lock().unwrap();
-            if guard.stopping {
+        let wake = {
+            let mut q = self.state.lock().unwrap();
+            if q.stopping {
                 return;
             }
-            guard.queue.extend(tasks);
-            guard.idle_workers > 0
+            q.items.extend(tasks);
+            q.idle > 0
         };
-        if should_notify {
+        if wake {
             self.cv.notify_all();
         }
     }
@@ -77,253 +72,190 @@ impl Wake for Task {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let should_enqueue = {
+        let enqueue = {
             let mut inner = self.inner.lock().unwrap();
-            match inner.status {
-                TaskStatus::Idle => {
-                    inner.status = TaskStatus::Queued;
+            match inner.1 {
+                State::Idle => {
+                    inner.1 = State::Queued;
                     true
                 }
-                TaskStatus::Running => {
-                    inner.status = TaskStatus::RunningAndWoken;
+                State::Running => {
+                    inner.1 = State::Notified;
                     false
                 }
-                TaskStatus::Queued | TaskStatus::RunningAndWoken | TaskStatus::Completed => false,
+                State::Queued | State::Notified | State::Done => false,
             }
         };
-        if should_enqueue {
-            self.queue.push_task(Arc::clone(self));
+        if enqueue {
+            self.queue.push(Arc::clone(self));
         }
     }
 }
 
-/// Многопоточный исполнитель для будущих с пробуждением через Waker.
 pub struct Executor {
-    queue: Arc<SharedQueue>,
+    queue: Arc<TaskQueue>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Executor {
     pub fn new(threads: usize) -> Self {
-        assert!(threads > 0, "число потоков исполнителя должно быть > 0");
-        let queue = Arc::new(SharedQueue {
+        assert!(threads > 0, "executor needs at least 1 thread");
+        let queue = Arc::new(TaskQueue {
             state: Mutex::new(QueueState {
-                queue: VecDeque::new(),
+                items: VecDeque::new(),
                 stopping: false,
-                started_workers: 0,
-                idle_workers: 0,
+                idle: 0,
             }),
             cv: Condvar::new(),
-            ready_cv: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let q = Arc::clone(&queue);
-            workers.push(thread::spawn(move || worker_loop(&q)));
-        }
-
-        {
-            let mut guard = queue.state.lock().unwrap();
-            while guard.started_workers < threads {
-                guard = queue.ready_cv.wait(guard).unwrap();
-            }
-        }
+        let workers = (0..threads)
+            .map(|_| {
+                let q = Arc::clone(&queue);
+                thread::spawn(move || worker_loop(q))
+            })
+            .collect();
 
         Self { queue, workers }
     }
 
-    pub fn spawn<F, T>(&self, future: F) -> SharedFuture<T>
+    pub fn spawn<F>(&self, fut: F) -> SharedFuture<F::Output>
     where
-        F: Future<Output = T> + Send + 'static,
-        T: Clone + Send + Sync + 'static,
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
-        let (mut promise, shared_future) = promise_pair::<T>();
-        let wrapped = async move {
-            let value = future.await;
-            let _ = promise.set_value(value);
-        };
-        let task = Arc::new(Task {
-            inner: Mutex::new(TaskInner {
-                future: Some(Box::pin(wrapped)),
-                status: TaskStatus::Queued,
-            }),
-            queue: Arc::clone(&self.queue),
-        });
-        self.queue.push_task(task);
-        shared_future
+        let (task, sf) = self.make_task(fut);
+        self.queue.push(task);
+        sf
     }
 
-    pub fn spawn_batch<F, T, I>(&self, futures: I) -> Vec<SharedFuture<T>>
+    pub fn spawn_batch<F>(&self, futs: impl IntoIterator<Item = F>) -> Vec<SharedFuture<F::Output>>
     where
-        I: IntoIterator<Item = F>,
-        F: Future<Output = T> + Send + 'static,
-        T: Clone + Send + Sync + 'static,
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
-        let mut results = Vec::new();
         let mut tasks = Vec::new();
-        for future in futures {
-            let (mut promise, shared_future) = promise_pair::<T>();
-            let wrapped = async move {
-                let value = future.await;
-                let _ = promise.set_value(value);
-            };
-            tasks.push(Arc::new(Task {
-                inner: Mutex::new(TaskInner {
-                    future: Some(Box::pin(wrapped)),
-                    status: TaskStatus::Queued,
-                }),
-                queue: Arc::clone(&self.queue),
-            }));
-            results.push(shared_future);
+        let mut futures = Vec::new();
+        for fut in futs {
+            let (task, sf) = self.make_task(fut);
+            tasks.push(task);
+            futures.push(sf);
         }
-        self.queue.push_batch(tasks);
-        results
+        self.queue.push_all(tasks);
+        futures
     }
 
-    pub fn spawn_result<F, T>(&self, future: F) -> SharedFuture<T>
+    fn make_task<F>(&self, fut: F) -> (Arc<Task>, SharedFuture<F::Output>)
     where
-        F: Future<Output = Result<T, FutureError>> + Send + 'static,
-        T: Clone + Send + Sync + 'static,
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
-        let (mut promise, shared_future) = promise_pair::<T>();
-        let wrapped = async move {
-            match future.await {
-                Ok(value) => {
-                    let _ = promise.set_value(value);
-                }
-                Err(FutureError::Failed(msg)) => {
-                    let _ = promise.set_error(msg);
-                }
-                Err(other) => {
-                    let _ = promise.set_error(other.to_string());
-                }
-            }
-        };
+        let (mut promise, sf) = promise_pair::<F::Output>();
+        let wrapped = Box::pin(async move {
+            let out = fut.await;
+            let _ = promise.set_value(out);
+        });
         let task = Arc::new(Task {
-            inner: Mutex::new(TaskInner {
-                future: Some(Box::pin(wrapped)),
-                status: TaskStatus::Queued,
-            }),
+            inner: Mutex::new((Some(wrapped), State::Queued)),
             queue: Arc::clone(&self.queue),
         });
-        self.queue.push_task(task);
-        shared_future
+        (task, sf)
     }
 }
 
 impl Drop for Executor {
     fn drop(&mut self) {
         {
-            let mut guard = self.queue.state.lock().unwrap();
-            guard.stopping = true;
+            let mut q = self.queue.state.lock().unwrap();
+            q.stopping = true;
         }
         self.queue.cv.notify_all();
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
         }
     }
 }
 
-fn worker_loop(queue: &Arc<SharedQueue>) {
-    {
-        let mut guard = queue.state.lock().unwrap();
-        guard.started_workers += 1;
-        queue.ready_cv.notify_all();
-    }
-
+fn worker_loop(queue: Arc<TaskQueue>) {
     loop {
         let task = {
-            let mut guard = queue.state.lock().unwrap();
-            while !guard.stopping && guard.queue.is_empty() {
-                guard.idle_workers += 1;
-                guard = queue.cv.wait(guard).unwrap();
-                guard.idle_workers -= 1;
+            let mut q = queue.state.lock().unwrap();
+            while !q.stopping && q.items.is_empty() {
+                q.idle += 1;
+                q = queue.cv.wait(q).unwrap();
+                q.idle -= 1;
             }
-            if guard.stopping && guard.queue.is_empty() {
-                return;
+            match q.items.pop_front() {
+                Some(t) => t,
+                None => return,
             }
-            guard.queue.pop_front().unwrap()
         };
 
         let mut fut = {
             let mut inner = task.inner.lock().unwrap();
-            match inner.future.take() {
-                Some(f) => {
-                    inner.status = TaskStatus::Running;
-                    f
-                }
-                None => continue,
+            if inner.1 == State::Done {
+                continue;
             }
+            let Some(f) = inner.0.take() else {
+                continue;
+            };
+            inner.1 = State::Running;
+            f
         };
 
         let waker = Waker::from(Arc::clone(&task));
         let mut cx = Context::from_waker(&waker);
-        let poll_res = fut.as_mut().poll(&mut cx);
+        if fut.as_mut().poll(&mut cx).is_ready() {
+            task.inner.lock().unwrap().1 = State::Done;
+            continue;
+        }
 
-        let re_enqueue = {
+        let requeue = {
             let mut inner = task.inner.lock().unwrap();
-            match poll_res {
-                Poll::Ready(()) => {
-                    inner.status = TaskStatus::Completed;
-                    false
-                }
-                Poll::Pending => {
-                    inner.future = Some(fut);
-                    if inner.status == TaskStatus::RunningAndWoken {
-                        inner.status = TaskStatus::Queued;
-                        true
-                    } else {
-                        inner.status = TaskStatus::Idle;
-                        false
-                    }
-                }
+            inner.0 = Some(fut);
+            if inner.1 == State::Notified {
+                inner.1 = State::Queued;
+                true
+            } else {
+                inner.1 = State::Idle;
+                false
             }
         };
-
-        if re_enqueue {
-            queue.push_task(task);
+        if requeue {
+            queue.push(task);
         }
     }
 }
 
-struct ThreadSignal {
-    notified: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl Wake for ThreadSignal {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+pub fn block_on<F: Future>(fut: F) -> F::Output {
+    struct ParkFlag(Mutex<bool>, Condvar);
+    impl Wake for ParkFlag {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_one();
+        }
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        let mut flag = self.notified.lock().unwrap();
-        *flag = true;
-        self.cv.notify_one();
-    }
-}
-
-/// Блокирующий мост между синхронным кодом и Future.
-pub fn block_on<F: Future>(future: F) -> F::Output {
-    let signal = Arc::new(ThreadSignal {
-        notified: Mutex::new(false),
-        cv: Condvar::new(),
-    });
-    let waker = Waker::from(Arc::clone(&signal));
+    let flag = Arc::new(ParkFlag(Mutex::new(false), Condvar::new()));
+    let waker = Waker::from(Arc::clone(&flag));
     let mut cx = Context::from_waker(&waker);
-    let mut pinned = pin!(future);
+    let mut pinned = pin!(fut);
 
     loop {
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => {
-                let mut flag = signal.notified.lock().unwrap();
-                while !*flag {
-                    flag = signal.cv.wait(flag).unwrap();
-                }
-                *flag = false;
-            }
+        if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+            return out;
         }
+        let mut woken = flag.0.lock().unwrap();
+        while !*woken {
+            woken = flag.1.wait(woken).unwrap();
+        }
+        *woken = false;
     }
+}
+
+pub fn await_shared<T: Clone>(sf: SharedFuture<T>) -> Result<T, FutureError> {
+    block_on(sf)
 }

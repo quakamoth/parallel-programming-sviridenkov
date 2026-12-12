@@ -22,30 +22,26 @@ func usage() {
 }
 
 func parseUint(text, what string) (uint64, error) {
-	value, err := strconv.ParseUint(text, 10, 64)
+	v, err := strconv.ParseUint(text, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("аргумент %s: ожидалось целое неотрицательное число, получено %q", what, text)
+		return 0, fmt.Errorf("аргумент %s: ожидалось целое число, получено %q", what, text)
 	}
-	return value, nil
+	return v, nil
 }
 
 func parseInt(text, what string) (int, error) {
-	value, err := parseUint(text, what)
+	v, err := parseUint(text, what)
 	if err != nil {
 		return 0, err
 	}
-	maxInt := uint64(^uint(0) >> 1)
-	if value > maxInt {
+	if v > uint64(^uint(0)>>1) {
 		return 0, fmt.Errorf("аргумент %s слишком велик", what)
 	}
-	return int(value), nil
+	return int(v), nil
 }
 
-func emit(value any) error {
-	if err := json.NewEncoder(os.Stdout).Encode(value); err != nil {
-		return fmt.Errorf("не удалось напечатать JSON: %w", err)
-	}
-	return nil
+func emit(v any) error {
+	return json.NewEncoder(os.Stdout).Encode(v)
 }
 
 func run(args []string) error {
@@ -53,9 +49,9 @@ func run(args []string) error {
 		usage()
 		return fmt.Errorf("не указана команда")
 	}
-	command, rest := args[0], args[1:]
+	cmd, rest := args[0], args[1:]
 
-	switch command {
+	switch cmd {
 	case "info":
 		if len(rest) != 0 {
 			return fmt.Errorf("использование: info")
@@ -69,11 +65,17 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		rep, err := solution.RunFutureScenario(waiters)
+		r, err := solution.CheckFuturePromise(waiters)
 		if err != nil {
 			return err
 		}
-		return emit(rep)
+		return emit(struct {
+			Waiters          int  `json:"waiters"`
+			ExpectedWaiters  int  `json:"expected_waiters"`
+			AllGotValue      bool `json:"all_got_value"`
+			SecondSetRefused bool `json:"second_set_refused"`
+			ErrorPropagated  bool `json:"error_propagated"`
+		}{r.Waiters, r.ExpectedWaiters, r.AllGotValue, r.SecondSetRefused, r.ErrorPropagated})
 	case "chain":
 		if len(rest) != 1 {
 			return fmt.Errorf("использование: chain <depth>")
@@ -82,10 +84,16 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return emit(solution.RunChainScenario(depth))
+		r := solution.MeasureChain(depth)
+		return emit(struct {
+			Result   uint64  `json:"result"`
+			Expected uint64  `json:"expected"`
+			Depth    uint64  `json:"depth"`
+			Seconds  float64 `json:"seconds"`
+		}{r.Result, r.Expected, r.Depth, r.Seconds})
 	case "parallel", "stress":
 		if len(rest) != 2 {
-			return fmt.Errorf("использование: %s <tasks> <threads>", command)
+			return fmt.Errorf("использование: %s <tasks> <threads>", cmd)
 		}
 		tasks, err := parseUint(rest[0], "tasks")
 		if err != nil {
@@ -95,11 +103,18 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		rep, err := solution.RunParallelScenario(tasks, threads)
+		r, err := solution.RunParallelTasks(tasks, threads)
 		if err != nil {
 			return err
 		}
-		return emit(rep)
+		return emit(struct {
+			Sum             uint64  `json:"sum"`
+			Expected        uint64  `json:"expected"`
+			Tasks           uint64  `json:"tasks"`
+			PeakConcurrency int     `json:"peak_concurrency"`
+			Threads         int     `json:"threads"`
+			Seconds         float64 `json:"seconds"`
+		}{r.Sum, r.Expected, r.Tasks, r.PeakConcurrency, r.Threads, r.Seconds})
 	case "error":
 		if len(rest) != 1 {
 			return fmt.Errorf("использование: error <depth>")
@@ -108,7 +123,12 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return emit(solution.RunErrorScenario(depth))
+		r := solution.CheckErrorChain(depth)
+		return emit(struct {
+			Propagated bool   `json:"propagated"`
+			Depth      uint64 `json:"depth"`
+			Message    string `json:"message"`
+		}{r.Propagated, r.Depth, r.Message})
 	case "bench":
 		if len(rest) != 2 {
 			return fmt.Errorf("использование: bench <tasks> <threads>")
@@ -121,14 +141,19 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		rep, err := solution.RunBenchScenario(tasks, threads)
+		r, err := solution.BenchExecutor(tasks, threads)
 		if err != nil {
 			return err
 		}
-		return emit(rep)
+		return emit(struct {
+			Tasks       uint64  `json:"tasks"`
+			Seconds     float64 `json:"seconds"`
+			TasksPerSec float64 `json:"tasks_per_sec"`
+			Correct     bool    `json:"correct"`
+		}{r.Tasks, r.Seconds, r.TasksPerSec, r.Correct})
 	default:
 		usage()
-		return fmt.Errorf("неизвестная команда: %s", command)
+		return fmt.Errorf("неизвестная команда: %s", cmd)
 	}
 	return nil
 }

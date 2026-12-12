@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <exception>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <span>
@@ -16,10 +17,9 @@ std::uint64_t to_u64(std::string_view text) {
     std::uint64_t value = 0;
     const auto* first = text.data();
     const auto* last = first + text.size();
-    const auto result = std::from_chars(first, last, value);
-    if (result.ec != std::errc{} || result.ptr != last) {
-        throw std::invalid_argument("ожидалось целое неотрицательное число: " +
-                                    std::string(text));
+    const auto res = std::from_chars(first, last, value);
+    if (res.ec != std::errc{} || res.ptr != last) {
+        throw std::invalid_argument("ожидалось целое число: " + std::string(text));
     }
     return value;
 }
@@ -27,59 +27,92 @@ std::uint64_t to_u64(std::string_view text) {
 std::size_t to_size(std::string_view text) {
     const auto value = to_u64(text);
     if (value > std::numeric_limits<std::size_t>::max()) {
-        throw std::invalid_argument("число слишком велико для этой платформы");
+        throw std::invalid_argument("слишком большое число: " + std::string(text));
     }
     return static_cast<std::size_t>(value);
 }
 
-void require_count(std::size_t actual, std::size_t expected,
-                   std::string_view usage) {
+void need(std::size_t actual, std::size_t expected, std::string_view usage) {
     if (actual != expected) {
         throw std::invalid_argument("использование: " + std::string(usage));
     }
 }
 
+void write_escaped(std::ostream& out, std::string_view s) {
+    for (char ch : s) {
+        if (ch == '"' || ch == '\\') {
+            out << '\\' << ch;
+        } else if (ch == '\n') {
+            out << "\\n";
+        } else {
+            out << ch;
+        }
+    }
+}
+
 int run(std::span<const std::string_view> args) {
     if (args.empty()) {
-        std::cerr << "команда не указана; доступно: info, future, chain, parallel, error, stress, bench\n";
+        std::cerr << "команда не указана; см. info\n";
         return 2;
     }
-    const std::string_view command = args[0];
+    const std::string_view cmd = args[0];
+    std::cout << std::fixed << std::setprecision(6);
 
-    if (command == "info") {
-        require_count(args.size(), 1, "info");
+    if (cmd == "info") {
+        need(args.size(), 1, "info");
         std::cout << "{\"lab\":11,\"language\":\"C++23\",\"model\":\"coroutines\"}\n";
         return 0;
     }
-    if (command == "future") {
-        require_count(args.size(), 2, "future <waiters>");
-        std::cout << pp::run_future_scenario(to_size(args[1])).json() << '\n';
+    if (cmd == "future") {
+        need(args.size(), 2, "future <waiters>");
+        const auto r = pp::check_future_promise(to_size(args[1]));
+        std::cout << "{\"waiters\":" << r.waiters
+                  << ",\"expected_waiters\":" << r.expected_waiters
+                  << ",\"all_got_value\":" << (r.all_got_value ? "true" : "false")
+                  << ",\"second_set_refused\":" << (r.second_set_refused ? "true" : "false")
+                  << ",\"error_propagated\":" << (r.error_propagated ? "true" : "false") << "}\n";
         return 0;
     }
-    if (command == "chain") {
-        require_count(args.size(), 2, "chain <depth>");
-        std::cout << pp::run_chain_scenario(to_size(args[1])).json() << '\n';
+    if (cmd == "chain") {
+        need(args.size(), 2, "chain <depth>");
+        const auto r = pp::measure_chain(to_size(args[1]));
+        std::cout << "{\"result\":" << r.result
+                  << ",\"expected\":" << r.expected
+                  << ",\"depth\":" << r.depth
+                  << ",\"seconds\":" << r.seconds << "}\n";
         return 0;
     }
-    if (command == "parallel" || command == "stress") {
-        require_count(args.size(), 3, std::string(command) + " <tasks> <threads>");
-        std::cout << pp::run_parallel_scenario(to_u64(args[1]), to_size(args[2])).json()
-                  << '\n';
+    if (cmd == "parallel" || cmd == "stress") {
+        need(args.size(), 3, std::string(cmd) + " <tasks> <threads>");
+        const auto r = pp::run_parallel_tasks(to_u64(args[1]), to_size(args[2]));
+        std::cout << "{\"sum\":" << r.sum
+                  << ",\"expected\":" << r.expected
+                  << ",\"tasks\":" << r.tasks
+                  << ",\"peak_concurrency\":" << r.peak_concurrency
+                  << ",\"threads\":" << r.threads
+                  << ",\"seconds\":" << r.seconds << "}\n";
         return 0;
     }
-    if (command == "error") {
-        require_count(args.size(), 2, "error <depth>");
-        std::cout << pp::run_error_scenario(to_size(args[1])).json() << '\n';
+    if (cmd == "error") {
+        need(args.size(), 2, "error <depth>");
+        const auto r = pp::check_error_chain(to_size(args[1]));
+        std::cout << "{\"propagated\":" << (r.propagated ? "true" : "false")
+                  << ",\"depth\":" << r.depth << ",\"message\":\"";
+        write_escaped(std::cout, r.message);
+        std::cout << "\"}\n";
         return 0;
     }
-    if (command == "bench") {
-        require_count(args.size(), 3, "bench <tasks> <threads>");
-        std::cout << pp::run_bench_scenario(to_u64(args[1]), to_size(args[2])).json()
-                  << '\n';
+    if (cmd == "bench") {
+        need(args.size(), 3, "bench <tasks> <threads>");
+        const auto r = pp::bench_executor(to_u64(args[1]), to_size(args[2]));
+        std::cout << "{\"tasks\":" << r.tasks
+                  << ",\"seconds\":" << r.seconds
+                  << ",\"tasks_per_sec\":" << r.tasks_per_sec
+                  << ",\"correct\":" << (r.correct ? "true" : "false") << "}\n";
         return 0;
     }
 
-    std::cerr << "неизвестная команда: " << command << '\n';
+    std::cerr << "неизвестная команда: " << cmd << '\n';
     return 2;
 }
 
