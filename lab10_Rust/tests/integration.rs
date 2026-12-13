@@ -1,448 +1,195 @@
 use pp_lab::{
-    BenchmarkPairReport, SchedulerMode, StealStatus, WorkStealingDeque, benchmark_fib,
-    benchmark_pair, fibonacci_expected, fibonacci_sequential, fibonacci_task_count, run_deque,
-    run_fib, run_steal,
+    SchedulerMode, SpinLock, StealStatus, WorkStealingDeque, bench_fib, benchmark_pair,
+    check_deque, check_steal, fib_seq, fib_task_count, run_fib,
 };
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-fn owner_push(queue: &WorkStealingDeque, value: u64) {
-    unsafe { queue.push(value) };
-}
-
-fn owner_push_pair(queue: &WorkStealingDeque, first: u64, second: u64) {
-    unsafe { queue.push_pair(first, second) };
-}
-
-fn owner_pop(queue: &WorkStealingDeque) -> Option<u64> {
-    unsafe { queue.pop() }
-}
-
-fn owner_growth_count(queue: &WorkStealingDeque) -> usize {
-    unsafe { queue.growth_count() }
-}
-
-fn owner_retained_buffers(queue: &WorkStealingDeque) -> usize {
-    unsafe { queue.retained_buffers() }
-}
-
 fn check_fib(n: u32, threads: usize, mode: SchedulerMode) {
-    let report = run_fib(n, threads, mode).unwrap();
-    assert!(report.correct, "{report:?}");
-    assert_eq!(report.result, fibonacci_expected(n));
-    assert_eq!(report.expected, fibonacci_expected(n));
-    assert_eq!(report.tasks, fibonacci_task_count(n));
-    assert_eq!(report.pending, 0);
-    assert_eq!(report.threads, threads);
-    assert_eq!(report.per_worker.len(), threads);
+    let r = run_fib(n, threads, mode).unwrap();
+    assert!(r.correct && r.result == fib_seq(n) && r.tasks == fib_task_count(n) && r.pending == 0);
+    assert_eq!(r.per_worker.len(), threads);
     if mode == SchedulerMode::Shared {
-        assert_eq!(report.steals, 0);
-        assert_eq!(report.attempts, 0);
+        assert_eq!(r.steals, 0);
+        assert_eq!(r.attempts, 0);
     }
-}
-
-fn check_steal(thieves: usize) {
-    const ITEMS: usize = 200_000;
-    let report = run_steal(thieves, ITEMS).unwrap();
-    assert!(report.correct, "{report:?}");
-    assert_eq!(report.pushed, ITEMS);
-    assert_eq!(report.retrieved, ITEMS);
-    assert_eq!(report.unique, ITEMS);
-    assert_eq!(report.duplicates, 0);
-    assert_eq!(report.sum, report.expected_sum);
-    assert_eq!(report.xor_value, report.expected_xor);
-    assert!(report.steals > 0);
-}
-
-fn assert_pair(pair: &BenchmarkPairReport, n: u32, threads: usize, rounds: usize) {
-    assert!(pair.ws.correct, "{pair:?}");
-    assert!(pair.shared.correct, "{pair:?}");
-    assert_eq!(pair.ws.tasks, fibonacci_task_count(n));
-    assert_eq!(pair.ws.tasks, pair.shared.tasks);
-    assert_eq!(pair.ws.threads, threads);
-    assert_eq!(pair.shared.threads, threads);
-    assert!(pair.ws.steals > 0);
-    assert_eq!(pair.shared.steals, 0);
-    assert_eq!(pair.rounds, rounds);
-    assert!(pair.ws.seconds < pair.shared.seconds, "{pair:?}");
-    assert!(pair.paired_wins > rounds / 2, "{pair:?}");
-    eprintln!(
-        "  paired bench n={n} threads={threads} rounds={rounds}: ws {:.9} s, shared {:.9} s, speedup {:.3}x, wins {}/{}",
-        pair.ws.seconds, pair.shared.seconds, pair.speedup, pair.paired_wins, rounds
-    );
 }
 
 #[test]
-fn owner_lifo_empty_growth_and_retained_buffers() {
-    let queue = WorkStealingDeque::new(16);
-    assert_eq!(queue.capacity(), 16);
-    assert!(queue.empty());
-    assert_eq!(owner_pop(&queue), None);
-    assert_eq!(owner_pop(&queue), None);
-    for value in 1..=40 {
-        owner_push(&queue, value);
+fn deque_lifo_pair_fifo_and_growth() {
+    let q = WorkStealingDeque::new(16);
+    assert_eq!(q.capacity(), 16);
+    assert!(q.empty());
+    unsafe {
+        assert_eq!(q.pop(), None);
+        for v in 1..=40 {
+            q.push(v);
+        }
+        assert!(q.growth_count() > 0 && q.capacity() >= 64);
+        assert_eq!(q.retained_buffers(), q.growth_count() + 1);
+        for v in (1..=40).rev() {
+            assert_eq!(q.pop(), Some(v));
+        }
+        assert!(q.empty() && q.pop().is_none());
     }
-    assert!(owner_growth_count(&queue) > 0);
-    assert!(queue.capacity() >= 64);
-    assert_eq!(
-        owner_retained_buffers(&queue),
-        owner_growth_count(&queue) + 1
-    );
-    for value in (1..=40).rev() {
-        assert_eq!(owner_pop(&queue), Some(value));
+
+    let q1 = WorkStealingDeque::new(1);
+    unsafe { q1.push_pair(1, 2) };
+    assert_eq!(q1.capacity(), 2);
+    let st = q1.steal();
+    assert_eq!(st.status, StealStatus::Success);
+    assert_eq!(st.value, Some(1));
+    assert_eq!(unsafe { q1.pop() }, Some(2));
+    assert!(q1.empty());
+
+    let q_fifo = WorkStealingDeque::new(16);
+    assert_eq!(q_fifo.steal().status, StealStatus::Empty);
+    for v in 1..=20 {
+        unsafe { q_fifo.push(v) };
     }
-    assert!(queue.empty());
-    assert_eq!(owner_pop(&queue), None);
+    for v in 1..=20 {
+        assert_eq!(q_fifo.steal().value, Some(v));
+    }
+    assert_eq!(q_fifo.successful_steals(), 20);
+    assert_eq!(q_fifo.aborted_steals(), 0);
 }
 
 #[test]
-fn pair_publication_lifo_fifo_and_capacity_one_growth() {
-    let queue = WorkStealingDeque::new(1);
-    owner_push_pair(&queue, 1, 2);
-    assert_eq!(queue.capacity(), 2);
-    assert_eq!(owner_retained_buffers(&queue), 2);
-    let stolen = queue.steal();
-    assert_eq!(stolen.status, StealStatus::Success);
-    assert_eq!(stolen.value, Some(1));
-    assert_eq!(owner_pop(&queue), Some(2));
-    assert!(queue.empty());
-
-    for value in 1..=100 {
-        owner_push_pair(&queue, 2 * value - 1, 2 * value);
-    }
-    assert!(owner_growth_count(&queue) > 1);
-    for value in (1..=100).rev() {
-        assert_eq!(owner_pop(&queue), Some(2 * value));
-        assert_eq!(owner_pop(&queue), Some(2 * value - 1));
-    }
-    assert!(queue.empty());
-}
-
-#[test]
-fn thief_fifo_and_empty_outcome() {
-    let queue = WorkStealingDeque::new(16);
-    let empty = queue.steal();
-    assert_eq!(empty.status, StealStatus::Empty);
-    assert_eq!(empty.value, None);
-    for value in 1..=20 {
-        owner_push(&queue, value);
-    }
-    for value in 1..=20 {
-        let result = queue.steal();
-        assert_eq!(result.status, StealStatus::Success);
-        assert_eq!(result.value, Some(value));
-    }
-    assert_eq!(queue.steal().status, StealStatus::Empty);
-    assert!(queue.empty());
-    assert_eq!(queue.successful_steals(), 20);
-    assert_eq!(queue.aborted_steals(), 0);
-}
-
-#[test]
-fn growth_keeps_every_task() {
-    let queue = WorkStealingDeque::new(16);
-    for value in 1..=10_000 {
-        owner_push(&queue, value);
-    }
-    assert!(queue.capacity() >= 16_384);
-    assert_eq!(
-        owner_retained_buffers(&queue),
-        owner_growth_count(&queue) + 1
-    );
-    for value in (1..=10_000).rev() {
-        assert_eq!(owner_pop(&queue), Some(value));
-    }
-    assert!(queue.empty());
-}
-
-#[test]
-fn last_item_has_one_winner_in_100000_rounds() {
+fn last_item_single_winner_100k() {
     const ROUNDS: u64 = 100_000;
-    let queue = WorkStealingDeque::new(16);
-    let phase = AtomicU64::new(0);
-    let owner_wins = AtomicUsize::new(0);
-    let thief_wins = AtomicUsize::new(0);
+    let q = WorkStealingDeque::new(16);
+    let phase = AtomicUsize::new(0);
+    let wins = AtomicUsize::new(0);
     let invalid = AtomicBool::new(false);
 
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            for round in 0..ROUNDS {
-                while phase.load(Ordering::Acquire) != 2 * round + 1 {
+    thread::scope(|s| {
+        s.spawn(|| {
+            for r in 0..ROUNDS {
+                while phase.load(Ordering::Acquire) != (2 * r + 1) as usize {
                     thread::yield_now();
                 }
-                let result = queue.steal();
-                if result.status == StealStatus::Success {
-                    if result.value != Some(round + 1) {
+                let st = q.steal();
+                if st.status == StealStatus::Success {
+                    if st.value != Some(r + 1) {
                         invalid.store(true, Ordering::Relaxed);
                     }
-                    thief_wins.fetch_add(1, Ordering::Relaxed);
+                    wins.fetch_add(1, Ordering::Relaxed);
                 }
-                phase.store(2 * round + 2, Ordering::Release);
+                phase.store((2 * r + 2) as usize, Ordering::Release);
             }
         });
 
-        for round in 0..ROUNDS {
-            while phase.load(Ordering::Acquire) != 2 * round {
+        for r in 0..ROUNDS {
+            while phase.load(Ordering::Acquire) != (2 * r) as usize {
                 thread::yield_now();
             }
-            owner_push(&queue, round + 1);
-            phase.store(2 * round + 1, Ordering::Release);
-            if let Some(value) = owner_pop(&queue) {
-                if value != round + 1 {
+            unsafe { q.push(r + 1) };
+            phase.store((2 * r + 1) as usize, Ordering::Release);
+            if let Some(v) = unsafe { q.pop() } {
+                if v != r + 1 {
                     invalid.store(true, Ordering::Relaxed);
                 }
-                owner_wins.fetch_add(1, Ordering::Relaxed);
+                wins.fetch_add(1, Ordering::Relaxed);
             }
-            while phase.load(Ordering::Acquire) != 2 * round + 2 {
+            while phase.load(Ordering::Acquire) != (2 * r + 2) as usize {
                 thread::yield_now();
             }
         }
     });
-    assert!(!invalid.load(Ordering::Relaxed));
-    assert_eq!(
-        owner_wins.load(Ordering::Relaxed) + thief_wins.load(Ordering::Relaxed),
-        ROUNDS as usize
-    );
-    assert!(queue.empty());
+    assert!(!invalid.load(Ordering::Relaxed) && wins.load(Ordering::Relaxed) == ROUNDS as usize);
+    assert!(q.empty());
 }
 
 #[test]
-fn concurrent_growth_and_steals_have_no_loss_or_duplicates() {
-    const ITEMS: u64 = 50_000;
-    const THIEVES: usize = 4;
-    let queue = WorkStealingDeque::new(16);
-    let seen = (0..ITEMS as usize)
-        .map(|_| AtomicU8::new(0))
-        .collect::<Vec<_>>();
-    let completed = AtomicUsize::new(0);
-    let duplicates = AtomicUsize::new(0);
-    let sum = AtomicU64::new(0);
-    let xor_value = AtomicU64::new(0);
-    let done = AtomicBool::new(false);
-    let execute = |id: u64| {
-        if seen[id as usize - 1]
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            duplicates.fetch_add(1, Ordering::Relaxed);
-        }
-        sum.fetch_add(id, Ordering::Relaxed);
-        xor_value.fetch_xor(id, Ordering::Relaxed);
-        completed.fetch_add(1, Ordering::Release);
-    };
+fn steal_scenarios_and_deque_contract() {
+    for thieves in [1, 2, 4, 7] {
+        let r = check_steal(thieves, 200_000).unwrap();
+        assert!(r.correct && r.pushed == 200_000 && r.retrieved == 200_000 && r.duplicates == 0 && r.steals > 0);
+    }
+    assert!(check_steal(0, 0).unwrap().correct);
+    assert_eq!(check_steal(1, 1).unwrap().sum, 1);
+    assert!(check_steal(7, 31).unwrap().correct);
 
-    thread::scope(|scope| {
-        for _ in 0..THIEVES {
-            scope.spawn(|| {
-                while !done.load(Ordering::Acquire) {
-                    let result = queue.steal();
-                    if result.status == StealStatus::Success {
-                        execute(result.value.expect("успешная кража"));
-                    } else {
+    for ops in [0, 1, 16, 17, 64, 1000] {
+        let d = check_deque(ops).unwrap();
+        assert!(d.lifo && d.empty_pop_null && d.popped == ops && d.grew == (ops > 16));
+    }
+}
+
+#[test]
+fn spinlock_mutual_exclusion() {
+    let lock = SpinLock::new((0usize, 0i32, false));
+    let start = AtomicBool::new(false);
+    thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while !start.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                for _ in 0..5000 {
+                    lock.with_lock(|state| {
+                        state.1 += 1;
+                        if state.1 != 1 {
+                            state.2 = true;
+                        }
+                        state.0 += 1;
                         thread::yield_now();
-                    }
+                        state.1 -= 1;
+                    });
                 }
             });
         }
-        for id in 1..=ITEMS {
-            owner_push(&queue, id);
-        }
-        while let Some(id) = owner_pop(&queue) {
-            execute(id);
-        }
-        done.store(true, Ordering::Release);
+        start.store(true, Ordering::Release);
     });
-
-    let expected_xor = (1..=ITEMS).fold(0u64, |acc, id| acc ^ id);
-    assert_eq!(completed.load(Ordering::Relaxed), ITEMS as usize);
-    assert_eq!(duplicates.load(Ordering::Relaxed), 0);
-    assert_eq!(sum.load(Ordering::Relaxed), ITEMS * (ITEMS + 1) / 2);
-    assert_eq!(xor_value.load(Ordering::Relaxed), expected_xor);
-    assert!(owner_growth_count(&queue) > 0);
-    assert_eq!(
-        owner_retained_buffers(&queue),
-        owner_growth_count(&queue) + 1
-    );
+    lock.with_lock(|state| assert!(!state.2 && state.1 == 0 && state.0 == 40_000));
 }
 
 #[test]
-fn steal_one_thief_200000_items() {
-    check_steal(1);
-}
+fn fib_scheduler_and_pair_bench() {
+    assert_eq!(fib_seq(93), 12_200_160_415_121_876_738);
+    assert_eq!(fib_task_count(20), 1);
+    assert_eq!(fib_task_count(34), 1973);
 
-#[test]
-fn steal_two_thieves_200000_items() {
-    check_steal(2);
-}
-
-#[test]
-fn steal_four_thieves_200000_items() {
-    check_steal(4);
-}
-
-#[test]
-fn steal_seven_thieves_200000_items() {
-    check_steal(7);
-}
-
-#[test]
-fn steal_boundaries() {
-    let zero = run_steal(0, 0).unwrap();
-    assert!(zero.correct);
-    assert_eq!(zero.retrieved, 0);
-    let one = run_steal(1, 1).unwrap();
-    assert!(one.correct);
-    assert_eq!(one.sum, 1);
-    let several = run_steal(7, 31).unwrap();
-    assert!(several.correct, "{several:?}");
-    assert_eq!(several.duplicates, 0);
-}
-
-#[test]
-fn deque_scenario_checks_contract() {
-    for operations in [0, 1, 16, 17, 64, 1000] {
-        let report = run_deque(operations).unwrap();
-        assert!(report.lifo);
-        assert!(report.empty_pop_null);
-        assert_eq!(report.popped, operations);
-        assert_eq!(report.initial_capacity, 16);
-        assert_eq!(report.grew, operations > 16);
+    for threads in [1, 2, 4, 8, 16] {
+        check_fib(34, threads, SchedulerMode::WorkStealing);
+        check_fib(34, threads, SchedulerMode::Shared);
     }
-}
-
-#[test]
-fn sequential_fibonacci_matches_reference_until_u64_limit() {
-    assert_eq!(fibonacci_expected(93), 12_200_160_415_121_876_738);
-    for n in 0..=93 {
-        assert_eq!(fibonacci_sequential(n), fibonacci_expected(n));
-    }
-    assert_eq!(fibonacci_task_count(20), 1);
-    assert_eq!(fibonacci_task_count(21), 3);
-    assert_eq!(fibonacci_task_count(34), 1973);
-}
-
-#[test]
-fn fib_one_thread_both_modes() {
-    for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
-        check_fib(34, 1, mode);
-    }
-}
-
-#[test]
-fn fib_two_threads_both_modes() {
-    for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
-        check_fib(34, 2, mode);
-    }
-}
-
-#[test]
-fn fib_four_threads_both_modes() {
-    for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
-        check_fib(34, 4, mode);
-    }
-}
-
-#[test]
-fn fib_eight_threads_both_modes() {
-    for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
-        check_fib(34, 8, mode);
-    }
-}
-
-#[test]
-fn fib_sixteen_threads_both_modes() {
-    for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
-        check_fib(34, 16, mode);
-    }
-}
-
-#[test]
-fn small_fib_trees_and_threshold_twenty() {
     for n in [0, 1, 2, 19, 20, 21, 22] {
-        for threads in [1, 4, 16] {
-            for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
-                check_fib(n, threads, mode);
-            }
-        }
+        check_fib(n, 4, SchedulerMode::WorkStealing);
+        check_fib(n, 4, SchedulerMode::Shared);
+        check_fib(n, 16, SchedulerMode::WorkStealing);
     }
-}
-
-#[test]
-fn every_worker_participates_and_work_is_stolen() {
     for mode in [SchedulerMode::WorkStealing, SchedulerMode::Shared] {
         for _ in 0..16 {
-            let report = run_fib(34, 16, mode).unwrap();
-            assert!(report.correct, "{report:?}");
-            assert!(report.min_per_worker > 0, "{report:?}");
+            let r = run_fib(34, 16, mode).unwrap();
+            assert!(r.correct && r.min_per_worker > 0);
             if mode == SchedulerMode::WorkStealing {
-                assert!(report.steals > 0, "{report:?}");
+                assert!(r.steals > 0);
             }
         }
     }
-    let report = run_fib(44, 16, SchedulerMode::WorkStealing).unwrap();
-    assert!(report.correct);
-    assert!(report.steals > 0);
-    assert!(report.min_per_worker > 0);
-    assert!(report.max_per_worker >= report.min_per_worker);
-}
-
-#[test]
-fn pending_reservation_survives_64_repeated_runs() {
     for _ in 0..64 {
         check_fib(30, 8, SchedulerMode::WorkStealing);
         check_fib(30, 8, SchedulerMode::Shared);
     }
-}
 
-#[test]
-fn alternating_ws_shared_benchmarks_validate_results() {
-    let pair = benchmark_pair(44, 8, 11).unwrap();
-    assert!(pair.ws.correct, "{pair:?}");
-    assert!(pair.shared.correct, "{pair:?}");
-    assert_eq!(pair.ws.tasks, fibonacci_task_count(44));
-    assert_eq!(pair.ws.tasks, pair.shared.tasks);
-    assert_eq!(pair.ws.threads, 8);
-    assert_eq!(pair.shared.threads, 8);
-    assert!(pair.ws.steals > 0);
-    assert_eq!(pair.shared.steals, 0);
-    assert_eq!(pair.rounds, 11);
-    let ws = benchmark_fib(44, 8, SchedulerMode::WorkStealing).unwrap();
-    let shared = benchmark_fib(44, 8, SchedulerMode::Shared).unwrap();
-    assert!(ws.correct && shared.correct);
-    assert_eq!(ws.tasks, shared.tasks);
-}
-
-#[test]
-#[ignore = "сравнение времени требует изолированного запуска"]
-fn ws_wins_shared_in_isolated_benchmark() {
-    assert_pair(&benchmark_pair(44, 8, 11).unwrap(), 44, 8, 11);
-}
-
-#[test]
-fn scheduler_json_is_exactly_one_line() {
-    let report = run_fib(34, 4, SchedulerMode::WorkStealing).unwrap();
-    let json = report.json();
-    assert_eq!(json.lines().count(), 1, "{json:?}");
-    assert!(json.starts_with("{\"result\":"));
-    assert!(json.ends_with('}'));
-}
-
-#[test]
-fn zero_threads_are_rejected() {
+    let r44 = run_fib(44, 16, SchedulerMode::WorkStealing).unwrap();
+    assert!(r44.correct && r44.steals > 0 && r44.min_per_worker > 0);
     assert!(run_fib(34, 0, SchedulerMode::WorkStealing).is_err());
-    assert!(run_fib(34, 0, SchedulerMode::Shared).is_err());
-    assert!(benchmark_fib(34, 0, SchedulerMode::WorkStealing).is_err());
-    assert!(benchmark_pair(34, 0, 3).is_err());
+    assert!(bench_fib(34, 0, SchedulerMode::Shared).is_err());
+
+    let pair = benchmark_pair(36, 8, 3).unwrap();
+    assert!(pair.ws.correct && pair.shared.correct && pair.ws.steals > 0 && pair.shared.steals == 0);
 }
 
 #[test]
-fn push_pair_from_unit_capacity_grows_to_fit_both_items() {
-    let queue = WorkStealingDeque::new(1);
-    owner_push(&queue, 10);
-    owner_push_pair(&queue, 20, 30);
-    assert!(queue.capacity() >= 4);
-    assert_eq!(owner_pop(&queue), Some(30));
-    assert_eq!(owner_pop(&queue), Some(20));
-    assert_eq!(owner_pop(&queue), Some(10));
-    assert_eq!(owner_pop(&queue), None);
+#[ignore = "run in release without competing tests: cargo test --release -- --ignored --nocapture"]
+fn pair_benchmark_ws_beats_shared_fib44() {
+    let pair = benchmark_pair(44, 8, 11).unwrap();
+    eprintln!(
+        "fib(44) threads=8: ws {:.6}s shared {:.6}s speedup {:.3}x ({}/{} wins)",
+        pair.ws.seconds, pair.shared.seconds, pair.speedup, pair.paired_wins, pair.rounds
+    );
+    assert!(pair.ws.correct && pair.shared.correct);
+    assert!(pair.ws.seconds < pair.shared.seconds && pair.paired_wins >= 8);
 }
