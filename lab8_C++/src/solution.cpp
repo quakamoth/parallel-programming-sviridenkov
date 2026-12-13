@@ -84,6 +84,31 @@ void kahan_add(double& sum, double& compensation, double value) {
     sum = next;
 }
 
+template <typename StepFn>
+BenchmarkResult measure_median(std::size_t n, std::size_t threads, StepFn&& step) {
+    require_positive_threads(threads);
+    constexpr std::size_t measured_runs = 7;
+    volatile std::uint64_t sink = 0;
+
+    sink = sink ^ step();
+    std::array<double, measured_runs> samples{};
+    for (std::size_t run = 0; run < measured_runs; ++run) {
+        const auto start = std::chrono::steady_clock::now();
+        const std::uint64_t value = step();
+        const auto finish = std::chrono::steady_clock::now();
+        sink = sink ^ value;
+        samples[run] = std::chrono::duration<double>(finish - start).count();
+    }
+    (void)sink;
+
+    std::sort(samples.begin(), samples.end());
+    const double seconds = samples[measured_runs / 2];
+    return BenchmarkResult{
+        .seconds = seconds,
+        .elements_per_sec = seconds > 0.0 ? static_cast<double>(n) / seconds : 0.0,
+    };
+}
+
 }
 
 std::vector<std::uint64_t> make_integer_data(std::size_t n) {
@@ -276,55 +301,18 @@ ScanResult scan_checked(std::span<const std::uint64_t> input,
 
 BenchmarkResult benchmark_reduce(std::span<const std::uint64_t> data,
                                  std::size_t threads) {
-    require_positive_threads(threads);
-    constexpr std::size_t measured_runs = 7;
-    volatile std::uint64_t sink = 0;
-
-    sink = sink ^ reduce_parallel(data, threads);
-    std::array<double, measured_runs> samples{};
-    for (std::size_t run = 0; run < measured_runs; ++run) {
-        const auto start = std::chrono::steady_clock::now();
-        const std::uint64_t value = reduce_parallel(data, threads);
-        const auto finish = std::chrono::steady_clock::now();
-        sink = sink ^ value;
-        samples[run] = std::chrono::duration<double>(finish - start).count();
-    }
-    (void)sink;
-
-    std::sort(samples.begin(), samples.end());
-    BenchmarkResult result;
-    result.seconds = samples[measured_runs / 2];
-    result.elements_per_sec = result.seconds > 0.0
-                                  ? static_cast<double>(data.size()) / result.seconds
-                                  : 0.0;
-    return result;
+    return measure_median(data.size(), threads, [&] {
+        return reduce_parallel(data, threads);
+    });
 }
 
 BenchmarkResult benchmark_scan(std::span<const std::uint64_t> data,
                                std::size_t threads) {
-    require_positive_threads(threads);
-    constexpr std::size_t measured_runs = 7;
     std::vector<std::uint64_t> output(data.size());
-    volatile std::uint64_t sink = 0;
-
-    scan_parallel(data, output, threads, ScanMode::Inclusive);
-    std::array<double, measured_runs> samples{};
-    for (std::size_t run = 0; run < measured_runs; ++run) {
-        const auto start = std::chrono::steady_clock::now();
+    return measure_median(data.size(), threads, [&] {
         scan_parallel(data, output, threads, ScanMode::Inclusive);
-        const auto finish = std::chrono::steady_clock::now();
-        sink = sink ^ (output.empty() ? 0U : output[output.size() / 2]);
-        samples[run] = std::chrono::duration<double>(finish - start).count();
-    }
-    (void)sink;
-
-    std::sort(samples.begin(), samples.end());
-    BenchmarkResult result;
-    result.seconds = samples[measured_runs / 2];
-    result.elements_per_sec = result.seconds > 0.0
-                                  ? static_cast<double>(data.size()) / result.seconds
-                                  : 0.0;
-    return result;
+        return output.empty() ? std::uint64_t{0} : output[output.size() / 2];
+    });
 }
 
 }

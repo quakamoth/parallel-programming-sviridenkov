@@ -123,22 +123,12 @@ void run_workers(std::size_t n, std::size_t threads, Schedule schedule,
         return;
     }
 
-    std::vector<std::thread> workers;
+    std::vector<std::jthread> workers;
     workers.reserve(threads - 1);
-    try {
-        for (std::size_t id = 1; id < threads; ++id) {
-            workers.emplace_back(worker, id);
-        }
-    } catch (...) {
-        for (auto& thread : workers) {
-            thread.join();
-        }
-        throw;
+    for (std::size_t id = 1; id < threads; ++id) {
+        workers.emplace_back(worker, id);
     }
     worker(0);
-    for (auto& thread : workers) {
-        thread.join();
-    }
 }
 
 RunResult execute(std::size_t n, std::size_t threads, Schedule schedule,

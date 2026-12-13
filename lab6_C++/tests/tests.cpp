@@ -30,44 +30,39 @@ void check_exact_once(std::size_t producers, std::size_t consumers,
     }
 
     std::atomic<std::uint64_t> consumed{0};
-    std::vector<std::thread> producer_threads;
-    producer_threads.reserve(producers);
-    for (std::size_t producer = 0; producer < producers; ++producer) {
-        producer_threads.emplace_back([&, producer]() {
-            for (std::uint64_t index = 0; index < items; ++index) {
-                const auto value = static_cast<std::uint64_t>(producer) * items + index + 1;
-                while (!queue.try_push(value)) {
-                    std::this_thread::yield();
+    {
+        std::vector<std::jthread> producer_threads;
+        producer_threads.reserve(producers);
+        for (std::size_t producer = 0; producer < producers; ++producer) {
+            producer_threads.emplace_back([&, producer]() {
+                for (std::uint64_t index = 0; index < items; ++index) {
+                    const auto value = static_cast<std::uint64_t>(producer) * items + index + 1;
+                    while (!queue.try_push(value)) {
+                        std::this_thread::yield();
+                    }
                 }
-            }
-        });
-    }
+            });
+        }
 
-    std::vector<std::thread> consumer_threads;
-    consumer_threads.reserve(consumers);
-    for (std::size_t consumer = 0; consumer < consumers; ++consumer) {
-        consumer_threads.emplace_back([&]() {
-            for (;;) {
-                if (consumed.load(std::memory_order_relaxed) == total) {
-                    return;
+        std::vector<std::jthread> consumer_threads;
+        consumer_threads.reserve(consumers);
+        for (std::size_t consumer = 0; consumer < consumers; ++consumer) {
+            consumer_threads.emplace_back([&]() {
+                for (;;) {
+                    if (consumed.load(std::memory_order_relaxed) == total) {
+                        return;
+                    }
+                    std::uint64_t value = 0;
+                    if (queue.try_pop(value)) {
+                        CHECK(value >= 1 && value <= total);
+                        seen[value - 1].fetch_add(1, std::memory_order_relaxed);
+                        consumed.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        std::this_thread::yield();
+                    }
                 }
-                std::uint64_t value = 0;
-                if (queue.try_pop(value)) {
-                    CHECK(value >= 1 && value <= total);
-                    seen[value - 1].fetch_add(1, std::memory_order_relaxed);
-                    consumed.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    std::this_thread::yield();
-                }
-            }
-        });
-    }
-
-    for (auto& thread : producer_threads) {
-        thread.join();
-    }
-    for (auto& thread : consumer_threads) {
-        thread.join();
+            });
+        }
     }
 
     CHECK_EQ(consumed.load(std::memory_order_relaxed), total);

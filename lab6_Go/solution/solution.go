@@ -288,7 +288,7 @@ func runQueue(queue queue64, producers, consumers, items uint64) (QueueResult, e
 	var backpressureSeen atomic.Bool
 	var invalidValue atomic.Bool
 
-	for producer := uint64(0); producer < producers; producer++ {
+	for producer := range producers {
 		producersDone.Add(1)
 		go func(id uint64) {
 			defer producersDone.Done()
@@ -298,7 +298,7 @@ func runQueue(queue queue64, producers, consumers, items uint64) (QueueResult, e
 			}
 
 			stats := &producerCounters[id]
-			for index := uint64(0); index < items; index++ {
+			for index := range items {
 				value := id*items + index + 1
 				for !queue.TryPush(value) {
 					stats.retries++
@@ -312,7 +312,7 @@ func runQueue(queue queue64, producers, consumers, items uint64) (QueueResult, e
 		}(producer)
 	}
 
-	for consumer := uint64(0); consumer < consumers; consumer++ {
+	for consumer := range consumers {
 		consumersDone.Add(1)
 		go func(id uint64) {
 			defer consumersDone.Done()
@@ -452,7 +452,7 @@ func RunFifo(items, requestedCapacity uint64) (FifoResult, error) {
 	producerDone.Add(1)
 	go func() {
 		defer producerDone.Done()
-		for index := uint64(0); index < items; index++ {
+		for index := range items {
 			value := index + 1
 			for !queue.TryPush(value) {
 				runtime.Gosched()
@@ -461,7 +461,7 @@ func RunFifo(items, requestedCapacity uint64) (FifoResult, error) {
 	}()
 
 	fifo := true
-	for index := uint64(0); index < items; index++ {
+	for index := range items {
 		var value uint64
 		for !queue.TryPop(&value) {
 			runtime.Gosched()
@@ -485,26 +485,22 @@ func RunBench(algorithm string, producers, consumers, items, requestedCapacity u
 	}
 
 	start := time.Now()
-	var result QueueResult
+	var queue queue64
 	var err error
 	switch algorithm {
 	case "mpmc":
-		result, err = RunQueue(producers, consumers, items, requestedCapacity)
+		queue, err = NewBoundedMpmcQueue(requestedCapacity)
 	case "mutex":
-		var queue *BoundedMutexQueue
 		queue, err = NewBoundedMutexQueue(requestedCapacity)
-		if err == nil {
-			result, err = runQueue(queue, producers, consumers, items)
-		}
 	case "channel":
-		var queue *BoundedChannelQueue
 		queue, err = NewBoundedChannelQueue(requestedCapacity)
-		if err == nil {
-			result, err = runQueue(queue, producers, consumers, items)
-		}
 	default:
 		return BenchResult{}, errors.New("ожидалось mpmc|mutex|channel")
 	}
+	if err != nil {
+		return BenchResult{}, err
+	}
+	result, err := runQueue(queue, producers, consumers, items)
 	if err != nil {
 		return BenchResult{}, err
 	}

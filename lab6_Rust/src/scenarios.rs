@@ -326,7 +326,6 @@ pub fn run_fifo(items: u64, capacity: usize) -> Result<FifoResult, Error> {
             }
         });
 
-        let mut expected_value = 0_u64;
         for expected in 1..=items {
             loop {
                 let mut value = 0;
@@ -334,7 +333,6 @@ pub fn run_fifo(items: u64, capacity: usize) -> Result<FifoResult, Error> {
                     if value != expected {
                         fifo = false;
                     }
-                    expected_value = value;
                     break;
                 }
                 thread::yield_now();
@@ -343,7 +341,7 @@ pub fn run_fifo(items: u64, capacity: usize) -> Result<FifoResult, Error> {
         if producer.join().is_err() {
             fifo = false;
         }
-        if queue.try_pop(&mut expected_value) {
+        if queue.try_pop(&mut 0) {
             fifo = false;
         }
     });

@@ -23,6 +23,16 @@ struct PoolFree {
     set: HashSet<*mut Node>,
 }
 
+impl PoolFree {
+    fn clear(&mut self) {
+        self.set.clear();
+        for node in self.queue.drain(..) {
+            // SAFETY: все узлы в free принадлежат пулу и не находятся в активных руках потоков.
+            unsafe { drop(Box::from_raw(node)) };
+        }
+    }
+}
+
 pub struct NodePool {
     free: Mutex<PoolFree>,
     allocated: AtomicU64,
@@ -100,11 +110,7 @@ impl NodePool {
     }
 
     pub fn clear_free(&self) {
-        let mut free = self.free.lock().expect("список свободных отравлен");
-        free.set.clear();
-        for node in free.queue.drain(..) {
-            unsafe { drop(Box::from_raw(node)) };
-        }
+        self.free.lock().expect("список свободных отравлен").clear();
     }
 }
 
@@ -116,11 +122,7 @@ impl Default for NodePool {
 
 impl Drop for NodePool {
     fn drop(&mut self) {
-        let free = self.free.get_mut().expect("список свободных отравлен");
-        free.set.clear();
-        for node in free.queue.drain(..) {
-            unsafe { drop(Box::from_raw(node)) };
-        }
+        self.free.get_mut().expect("список свободных отравлен").clear();
     }
 }
 

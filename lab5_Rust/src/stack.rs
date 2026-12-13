@@ -109,11 +109,11 @@ impl TreiberStack {
         self.head.load(Ordering::Acquire).is_null()
     }
 
-    pub fn drain_sum(&self) -> u64 {
+    fn drain_with(&self, mut pop: impl FnMut(&Self) -> Option<u64>) -> u64 {
         let mut sum = 0;
         let limit = self.pool.allocated();
         for _ in 0..limit {
-            match self.pop() {
+            match pop(self) {
                 Some(value) => sum += value,
                 None => break,
             }
@@ -121,16 +121,13 @@ impl TreiberStack {
         sum
     }
 
+    pub fn drain_sum(&self) -> u64 {
+        self.drain_with(Self::pop)
+    }
+
     pub unsafe fn drain_sum_naive(&self) -> u64 {
-        let mut sum = 0;
-        let limit = self.pool.allocated();
-        for _ in 0..limit {
-            match unsafe { self.pop_naive() } {
-                Some(value) => sum += value,
-                None => break,
-            }
-        }
-        sum
+        // SAFETY: контракт вызова совпадает с pop_naive — без конкурентных читателей.
+        self.drain_with(|s| unsafe { s.pop_naive() })
     }
 }
 

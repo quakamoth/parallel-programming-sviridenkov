@@ -92,6 +92,39 @@ pub fn sequential_reduce_float(data: &[f64]) -> f64 {
     data.iter().fold(0.0, |sum, &value| sum + value)
 }
 
+fn sum_float_block(block: &[f64], kahan: bool) -> DoubleSlot {
+    if kahan {
+        let mut sum = 0.0;
+        let mut compensation = 0.0;
+        for &value in block {
+            kahan_add(&mut sum, &mut compensation, value);
+        }
+        DoubleSlot { sum, compensation }
+    } else {
+        DoubleSlot {
+            sum: sequential_reduce_float(block),
+            compensation: 0.0,
+        }
+    }
+}
+
+fn scan_block(input: &[u64], output: &mut [u64], mut local: u64, mode: ScanMode) {
+    match mode {
+        ScanMode::Inclusive => {
+            for (in_val, out_val) in input.iter().zip(output.iter_mut()) {
+                local = local.wrapping_add(*in_val);
+                *out_val = local;
+            }
+        }
+        ScanMode::Exclusive => {
+            for (in_val, out_val) in input.iter().zip(output.iter_mut()) {
+                *out_val = local;
+                local = local.wrapping_add(*in_val);
+            }
+        }
+    }
+}
+
 fn integer_block_sums(data: &[u64], threads: usize) -> Result<Vec<U64Slot>, String> {
     let workers = worker_count(data.len(), threads)?;
     if workers == 0 {
@@ -114,18 +147,10 @@ fn integer_block_sums(data: &[u64], threads: usize) -> Result<Vec<U64Slot>, Stri
             let (begin, end) = block_range(data.len(), workers, index);
             let block = &data[begin..end];
             scope.spawn(move || {
-                let mut local_sum = 0u64;
-                for &value in block {
-                    local_sum = local_sum.wrapping_add(value);
-                }
-                slot[0].value = local_sum;
+                slot[0].value = sequential_reduce(block);
             });
         }
-        let mut local_sum = 0u64;
-        for &value in block0 {
-            local_sum = local_sum.wrapping_add(value);
-        }
-        slot0.value = local_sum;
+        slot0.value = sequential_reduce(block0);
     });
     Ok(partials)
 }
@@ -144,17 +169,7 @@ fn float_block_sums(data: &[f64], threads: usize, kahan: bool) -> Result<Vec<Dou
         workers
     ];
     if workers == 1 {
-        if kahan {
-            let mut sum = 0.0;
-            let mut compensation = 0.0;
-            for &value in data {
-                kahan_add(&mut sum, &mut compensation, value);
-            }
-            partials[0].sum = sum;
-            partials[0].compensation = compensation;
-        } else {
-            partials[0].sum = sequential_reduce_float(data);
-        }
+        partials[0] = sum_float_block(data, kahan);
         return Ok(partials);
     }
 
@@ -168,38 +183,10 @@ fn float_block_sums(data: &[f64], threads: usize, kahan: bool) -> Result<Vec<Dou
             let (begin, end) = block_range(data.len(), workers, index);
             let block = &data[begin..end];
             scope.spawn(move || {
-                if kahan {
-                    let mut local_sum = 0.0;
-                    let mut local_compensation = 0.0;
-                    for &value in block {
-                        kahan_add(&mut local_sum, &mut local_compensation, value);
-                    }
-                    slot[0].sum = local_sum;
-                    slot[0].compensation = local_compensation;
-                } else {
-                    let mut local_sum = 0.0;
-                    for &value in block {
-                        local_sum += value;
-                    }
-                    slot[0].sum = local_sum;
-                }
+                slot[0] = sum_float_block(block, kahan);
             });
         }
-        if kahan {
-            let mut local_sum = 0.0;
-            let mut local_compensation = 0.0;
-            for &value in block0 {
-                kahan_add(&mut local_sum, &mut local_compensation, value);
-            }
-            slot0.sum = local_sum;
-            slot0.compensation = local_compensation;
-        } else {
-            let mut local_sum = 0.0;
-            for &value in block0 {
-                local_sum += value;
-            }
-            slot0.sum = local_sum;
-        }
+        *slot0 = sum_float_block(block0, kahan);
     });
     Ok(partials)
 }
@@ -255,21 +242,7 @@ pub fn scan_parallel(
     }
 
     if workers == 1 {
-        let mut local = partials[0].value;
-        match mode {
-            ScanMode::Inclusive => {
-                for i in 0..input.len() {
-                    local = local.wrapping_add(input[i]);
-                    output[i] = local;
-                }
-            }
-            ScanMode::Exclusive => {
-                for i in 0..input.len() {
-                    output[i] = local;
-                    local = local.wrapping_add(input[i]);
-                }
-            }
-        }
+        scan_block(input, output, partials[0].value, mode);
         return Ok(());
     }
 
@@ -284,39 +257,9 @@ pub fn scan_parallel(
             remaining = rest;
             let block = &input[begin..end];
             let initial = partials[index].value;
-            scope.spawn(move || match mode {
-                ScanMode::Inclusive => {
-                    let mut local = initial;
-                    for i in 0..block.len() {
-                        local = local.wrapping_add(block[i]);
-                        out[i] = local;
-                    }
-                }
-                ScanMode::Exclusive => {
-                    let mut local = initial;
-                    for i in 0..block.len() {
-                        out[i] = local;
-                        local = local.wrapping_add(block[i]);
-                    }
-                }
-            });
+            scope.spawn(move || scan_block(block, out, initial, mode));
         }
-        match mode {
-            ScanMode::Inclusive => {
-                let mut local = initial0;
-                for i in 0..block0.len() {
-                    local = local.wrapping_add(block0[i]);
-                    out0[i] = local;
-                }
-            }
-            ScanMode::Exclusive => {
-                let mut local = initial0;
-                for i in 0..block0.len() {
-                    out0[i] = local;
-                    local = local.wrapping_add(block0[i]);
-                }
-            }
-        }
+        scan_block(block0, out0, initial0, mode);
     });
     Ok(())
 }
@@ -368,37 +311,36 @@ fn finish_benchmark(n: usize, seconds: f64) -> BenchmarkResult {
     }
 }
 
-pub fn benchmark_reduce(data: &[u64], threads: usize) -> Result<BenchmarkResult, String> {
+fn measure_median<F: FnMut() -> Result<u64, String>>(
+    n: usize,
+    threads: usize,
+    mut step: F,
+) -> Result<BenchmarkResult, String> {
     require_positive_threads(threads)?;
-    black_box(reduce_parallel(data, threads)?);
+    black_box(step()?);
     let mut samples = [0.0; MEASURED_RUNS];
     let mut sink = 0u64;
     for sample in &mut samples {
         let start = Instant::now();
-        let value = black_box(reduce_parallel(data, threads)?);
-        sink ^= value;
+        sink ^= black_box(step()?);
         *sample = start.elapsed().as_secs_f64();
     }
     black_box(sink);
-    Ok(finish_benchmark(data.len(), median_seconds(&mut samples)))
+    Ok(finish_benchmark(n, median_seconds(&mut samples)))
+}
+
+pub fn benchmark_reduce(data: &[u64], threads: usize) -> Result<BenchmarkResult, String> {
+    measure_median(data.len(), threads, || reduce_parallel(data, threads))
 }
 
 pub fn benchmark_scan(data: &[u64], threads: usize) -> Result<BenchmarkResult, String> {
     require_positive_threads(threads)?;
     let mut output = vec![0; data.len()];
-    scan_parallel(data, &mut output, threads, ScanMode::Inclusive)?;
-    black_box(&output);
-    let mut samples = [0.0; MEASURED_RUNS];
-    let mut sink = 0u64;
-    for sample in &mut samples {
-        let start = Instant::now();
+    measure_median(data.len(), threads, || {
         scan_parallel(data, &mut output, threads, ScanMode::Inclusive)?;
-        sink ^= output.get(data.len() / 2).copied().unwrap_or(0);
-        *sample = start.elapsed().as_secs_f64();
-    }
-    black_box(sink);
-    black_box(&output);
-    Ok(finish_benchmark(data.len(), median_seconds(&mut samples)))
+        black_box(&output);
+        Ok(output.get(data.len() / 2).copied().unwrap_or(0))
+    })
 }
 
 #[cfg(test)]

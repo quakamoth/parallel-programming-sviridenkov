@@ -81,6 +81,14 @@ pub fn run_aba(mode: &str) -> AbaResult {
     let go = AtomicBool::new(false);
     let pushed_sum = 1 + 2 + 3 + 1;
 
+    let pop_one = || {
+        if guarded {
+            stack.pop()
+        } else {
+            unsafe { stack.pop_naive() }
+        }
+    };
+
     thread::scope(|scope| {
         let handle = scope.spawn(|| {
             let hook = |_, _| {
@@ -101,25 +109,17 @@ pub fn run_aba(mode: &str) -> AbaResult {
             thread::yield_now();
         }
 
-        let (first, second) = if guarded {
-            (stack.pop(), stack.pop())
-        } else {
-            unsafe { (stack.pop_naive(), stack.pop_naive()) }
-        };
+        let (first, second) = (pop_one(), pop_one());
         stack.push(1);
 
         go.store(true, Ordering::SeqCst);
         let victim_value = handle.join().expect("поток-жертва завершился паникой");
+        let popped_sum: u64 = [first, second, victim_value].into_iter().flatten().sum();
 
-        let mut popped_sum = first.unwrap_or(0) + second.unwrap_or(0);
-        if let Some(value) = victim_value {
-            popped_sum += value;
-        }
-
-        let remaining_sum = if !guarded {
-            unsafe { stack.drain_sum_naive() }
-        } else {
+        let remaining_sum = if guarded {
             stack.drain_sum()
+        } else {
+            unsafe { stack.drain_sum_naive() }
         };
 
         AbaResult {

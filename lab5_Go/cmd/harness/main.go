@@ -63,6 +63,26 @@ func parseNaive(rest []string) (bool, error) {
 	return false, fmt.Errorf("режим %q: ожидалось naive", rest[2])
 }
 
+func parseStackArgs(rest []string, usageMsg string) (int, uint64, bool, error) {
+	if len(rest) < 2 {
+		usage()
+		return 0, 0, false, fmt.Errorf("%s", usageMsg)
+	}
+	threads, err := parseThreads(rest[0])
+	if err != nil {
+		return 0, 0, false, err
+	}
+	ops, err := parseUint(rest[1], "ops")
+	if err != nil {
+		return 0, 0, false, err
+	}
+	naive, err := parseNaive(rest)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return threads, ops, naive, nil
+}
+
 func printJSON(writer io.Writer, payload any) error {
 	return json.NewEncoder(writer).Encode(payload)
 }
@@ -87,19 +107,7 @@ func run(args []string, stdout io.Writer) error {
 		})
 
 	case "stack", "stress":
-		if len(rest) < 2 {
-			usage()
-			return fmt.Errorf("использование: %s <T> <ops> [naive]", command)
-		}
-		threads, err := parseThreads(rest[0])
-		if err != nil {
-			return err
-		}
-		ops, err := parseUint(rest[1], "ops")
-		if err != nil {
-			return err
-		}
-		naive, err := parseNaive(rest)
+		threads, ops, naive, err := parseStackArgs(rest, fmt.Sprintf("использование: %s <T> <ops> [naive]", command))
 		if err != nil {
 			return err
 		}
@@ -153,19 +161,7 @@ func run(args []string, stdout io.Writer) error {
 		})
 
 	case "bench":
-		if len(rest) < 2 {
-			usage()
-			return fmt.Errorf("использование: bench <T> <ops> [naive]")
-		}
-		threads, err := parseThreads(rest[0])
-		if err != nil {
-			return err
-		}
-		ops, err := parseUint(rest[1], "ops")
-		if err != nil {
-			return err
-		}
-		naive, err := parseNaive(rest)
+		threads, ops, naive, err := parseStackArgs(rest, "использование: bench <T> <ops> [naive]")
 		if err != nil {
 			return err
 		}

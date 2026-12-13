@@ -2,6 +2,7 @@ package solution
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -117,34 +118,23 @@ func mix(state uint64, rounds uint64) uint64 {
 	return state
 }
 
-func processUniform(output []uint64, begin, end int, stats *workerStats) {
-	var checksum uint64
-	for i := begin; i < end; i++ {
-		value := mix(uint64(i+1), 16)
-		output[i] = value
-		checksum += value
-	}
-	stats.checksum += checksum
-	stats.items += uint64(end - begin)
-}
-
-func processSkew(output []uint64, begin, end, n int, stats *workerStats) {
-	var checksum uint64
-	for i := begin; i < end; i++ {
-		value := mix(uint64(i+1), roundsFor(i, n, true))
-		output[i] = value
-		checksum += value
-	}
-	stats.checksum += checksum
-	stats.items += uint64(end - begin)
-}
-
 func processRange(output []uint64, begin, end, n int, skew bool, stats *workerStats) {
+	var checksum uint64
 	if skew {
-		processSkew(output, begin, end, n, stats)
+		for i := begin; i < end; i++ {
+			value := mix(uint64(i+1), roundsFor(i, n, true))
+			output[i] = value
+			checksum += value
+		}
 	} else {
-		processUniform(output, begin, end, stats)
+		for i := begin; i < end; i++ {
+			value := mix(uint64(i+1), 16)
+			output[i] = value
+			checksum += value
+		}
 	}
+	stats.checksum += checksum
+	stats.items += uint64(end - begin)
 }
 
 func dynamicWorker(output []uint64, n, threads int, schedule Schedule, skew bool, cursor *paddedCounter, stats *workerStats) {
@@ -210,14 +200,8 @@ func ReferenceChecksum(n int, skew bool) (uint64, error) {
 		return 0, err
 	}
 	var checksum uint64
-	for i := 0; i < n; i++ {
-		var rounds uint64
-		if skew {
-			rounds = roundsFor(i, n, true)
-		} else {
-			rounds = 16
-		}
-		checksum += mix(uint64(i+1), rounds)
+	for i := range n {
+		checksum += mix(uint64(i+1), roundsFor(i, n, skew))
 	}
 	return checksum, nil
 }
@@ -237,11 +221,7 @@ func ParallelMap(n, threads int, schedule Schedule, skew bool) (RunResult, error
 	}
 
 	start := time.Now()
-	if skew {
-		runWorkers(n, threads, schedule, true, values, stats)
-	} else {
-		runWorkers(n, threads, schedule, false, values, stats)
-	}
+	runWorkers(n, threads, schedule, skew, values, stats)
 	seconds := time.Since(start).Seconds()
 
 	var checksum, total uint64
@@ -253,18 +233,9 @@ func ParallelMap(n, threads int, schedule Schedule, skew bool) (RunResult, error
 	if total != uint64(n) {
 		return RunResult{}, fmt.Errorf("расписание потеряло или повторило элементы: total=%d n=%d items=%v", total, n, items)
 	}
-	var minItems, maxItems uint64
-	for id, count := range items {
-		if id == 0 || count < minItems {
-			minItems = count
-		}
-		if count > maxItems {
-			maxItems = count
-		}
-	}
 	return RunResult{
 		Values: values, Items: items, Checksum: checksum, Seconds: seconds,
-		MinItems: minItems, MaxItems: maxItems,
+		MinItems: slices.Min(items), MaxItems: slices.Max(items),
 	}, nil
 }
 

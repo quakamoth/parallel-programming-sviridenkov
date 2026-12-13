@@ -56,10 +56,10 @@ func RunStack(threads int, ops uint64, naive bool) StackResult {
 	var wg sync.WaitGroup
 	wg.Add(threads)
 
-	for threadIndex := 0; threadIndex < threads; threadIndex++ {
+	for threadIndex := range threads {
 		go func(index int) {
 			defer wg.Done()
-			for step := uint64(0); step < ops; step++ {
+			for step := range ops {
 				value := uint64(index)*1_000_003 + step + 1
 				stack.Push(value)
 				pushed.Add(1)
@@ -112,29 +112,29 @@ func RunAba(mode string) AbaResult {
 	stack.Push(2)
 	stack.Push(1)
 
-	var ready atomic.Bool
-	var proceed atomic.Bool
-	var done atomic.Bool
+	var ready, proceed, done, victimOK atomic.Bool
 	var victimValue atomic.Uint64
-	var victimOK atomic.Bool
+
+	popFn := stack.PopNaive
+	hookPopFn := stack.PopNaiveWithHook
+	drainFn := stack.DrainSumNaive
+	modeName := "naive"
+	if guarded {
+		popFn = stack.Pop
+		hookPopFn = stack.PopGuardedWithHook
+		drainFn = stack.DrainSum
+		modeName = "guarded"
+	}
 
 	go func() {
 		defer done.Store(true)
 		var once sync.Once
-		hook := func(_, _ *Node) {
+		value, ok := hookPopFn(func(_, _ *Node) {
 			once.Do(func() { ready.Store(true) })
 			for !proceed.Load() {
 				runtime.Gosched()
 			}
-		}
-
-		var value uint64
-		var ok bool
-		if guarded {
-			value, ok = stack.PopGuardedWithHook(hook)
-		} else {
-			value, ok = stack.PopNaiveWithHook(hook)
-		}
+		})
 		victimValue.Store(value)
 		victimOK.Store(ok)
 	}()
@@ -143,14 +143,8 @@ func RunAba(mode string) AbaResult {
 		runtime.Gosched()
 	}
 
-	var first, second uint64
-	if guarded {
-		first, _ = stack.Pop()
-		second, _ = stack.Pop()
-	} else {
-		first, _ = stack.PopNaive()
-		second, _ = stack.PopNaive()
-	}
+	first, _ := popFn()
+	second, _ := popFn()
 	stack.Push(1)
 
 	proceed.Store(true)
@@ -163,18 +157,8 @@ func RunAba(mode string) AbaResult {
 		poppedSum += victimValue.Load()
 	}
 
-	remaining := uint64(0)
-	if guarded {
-		remaining = stack.DrainSum()
-	} else {
-		remaining = stack.DrainSumNaive()
-	}
-
+	remaining := drainFn()
 	const pushedSum = 1 + 2 + 3 + 1
-	modeName := "naive"
-	if guarded {
-		modeName = "guarded"
-	}
 
 	return AbaResult{
 		Mode:         modeName,
@@ -188,8 +172,8 @@ func RunAba(mode string) AbaResult {
 func RunDrain(items uint64) DrainResult {
 	stack := newGuardedStack()
 
-	for value := uint64(1); value <= items; value++ {
-		stack.Push(value)
+	for value := range items {
+		stack.Push(value + 1)
 	}
 
 	popped := uint64(0)

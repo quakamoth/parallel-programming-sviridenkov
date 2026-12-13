@@ -163,11 +163,9 @@ impl BoundedMpmcQueue {
 
     fn try_push_single(&self, value: u64) -> bool {
         let cell = &self.cells[0];
-        #[allow(unused_mut)]
-        let mut expected = SINGLE_EMPTY;
         loop {
             match cell.sequence.compare_exchange_weak(
-                expected,
+                SINGLE_EMPTY,
                 SINGLE_WRITING,
                 Ordering::Acquire,
                 Ordering::Relaxed,
@@ -187,11 +185,9 @@ impl BoundedMpmcQueue {
 
     fn try_pop_single(&self, value: &mut u64) -> bool {
         let cell = &self.cells[0];
-        #[allow(unused_mut)]
-        let mut expected = SINGLE_FULL;
         loop {
             match cell.sequence.compare_exchange_weak(
-                expected,
+                SINGLE_FULL,
                 SINGLE_READING,
                 Ordering::Acquire,
                 Ordering::Relaxed,

@@ -97,10 +97,13 @@ fn validate_threads(threads: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn reserve_exact<T>(values: &mut Vec<T>, capacity: usize, name: &str) -> Result<(), String> {
+fn alloc_vec<T: Clone>(len: usize, value: T, name: &str) -> Result<Vec<T>, String> {
+    let mut values = Vec::new();
     values
-        .try_reserve_exact(capacity)
-        .map_err(|_| format!("не удалось выделить память для {name}"))
+        .try_reserve_exact(len)
+        .map_err(|_| format!("не удалось выделить память для {name}"))?;
+    values.resize(len, value);
+    Ok(values)
 }
 
 #[inline]
@@ -210,30 +213,23 @@ fn run_workers<const SKEW: bool>(
         return Ok(());
     }
 
-    let mut cells = Vec::new();
-    reserve_exact(&mut cells, threads, "ссылок на статистику")?;
-    cells.extend(stats.iter_mut());
-    let (first, rest) = cells
+    let (first, rest) = stats
         .split_first_mut()
         .ok_or_else(|| "нет рабочего потока 0".to_string())?;
 
-    let result = thread::scope(|scope| -> Result<(), String> {
-        for (offset, slot) in rest.iter_mut().enumerate() {
-            let id = offset + 1;
+    thread::scope(|scope| -> Result<(), String> {
+        for (id, slot) in (1usize..).zip(rest.iter_mut()) {
             let cursor = &cursor;
-            let cell = &mut **slot;
             thread::Builder::new()
                 .name(format!("lab7-{id}"))
                 .spawn_scoped(scope, move || {
-                    worker::<SKEW>(id, n, threads, schedule, output, cursor, cell);
+                    worker::<SKEW>(id, n, threads, schedule, output, cursor, slot);
                 })
                 .map_err(|error| format!("не удалось создать поток {id}: {error}"))?;
         }
         worker::<SKEW>(0, n, threads, schedule, output, &cursor, first);
         Ok(())
-    });
-    drop(cells);
-    result
+    })
 }
 
 pub fn reference_checksum(n: usize, skew: bool) -> Result<u64, String> {
@@ -255,15 +251,9 @@ pub fn parallel_map(
     validate_n(n)?;
     validate_threads(threads)?;
 
-    let mut values = Vec::new();
-    reserve_exact(&mut values, n, "выходного массива")?;
-    values.resize(n, 0);
-    let mut items = Vec::new();
-    reserve_exact(&mut items, threads, "items")?;
-    items.resize(threads, 0);
-    let mut stats = Vec::new();
-    reserve_exact(&mut stats, threads, "статистики потоков")?;
-    stats.resize(threads, WorkerStats::default());
+    let mut values = alloc_vec(n, 0, "выходного массива")?;
+    let mut items = alloc_vec(threads, 0, "items")?;
+    let mut stats = alloc_vec(threads, WorkerStats::default(), "статистики потоков")?;
 
     if n == 0 {
         return Ok(RunResult {
@@ -321,7 +311,9 @@ pub fn measure_median(
     }
     let warmup = parallel_map(n, threads, schedule, skew)?;
     let mut samples = Vec::new();
-    reserve_exact(&mut samples, repetitions, "измерений")?;
+    samples
+        .try_reserve_exact(repetitions)
+        .map_err(|_| "не удалось выделить память для измерений".to_string())?;
     for _ in 0..repetitions {
         let run = parallel_map(n, threads, schedule, skew)?;
         if run.checksum != warmup.checksum {

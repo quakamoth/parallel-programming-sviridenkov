@@ -4,14 +4,20 @@
 
 namespace pp::lab05 {
 
-void StackNaive::push(int value) {
-    Node* node = pool_.allocate(value);
+namespace {
 
-    Node* head = head_.load(std::memory_order_relaxed);
+void push_node(std::atomic<Node*>& head_slot, Node* node) noexcept {
+    Node* head = head_slot.load(std::memory_order_relaxed);
     do {
         node->next = head;
-    } while (!head_.compare_exchange_weak(head, node, std::memory_order_release,
-                                          std::memory_order_relaxed));
+    } while (!head_slot.compare_exchange_weak(head, node, std::memory_order_release,
+                                               std::memory_order_relaxed));
+}
+
+}  // namespace
+
+void StackNaive::push(int value) {
+    push_node(head_, pool_.allocate(value));
 }
 
 std::optional<int> StackNaive::pop() {
@@ -45,13 +51,7 @@ StackGuarded::~StackGuarded() {
 }
 
 void StackGuarded::push(int value) {
-    Node* node = pool_.allocate(value);
-
-    Node* head = head_.load(std::memory_order_relaxed);
-    do {
-        node->next = head;
-    } while (!head_.compare_exchange_weak(head, node, std::memory_order_release,
-                                          std::memory_order_relaxed));
+    push_node(head_, pool_.allocate(value));
 }
 
 std::optional<int> StackGuarded::pop() {

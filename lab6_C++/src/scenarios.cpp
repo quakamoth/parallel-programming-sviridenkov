@@ -113,36 +113,30 @@ QueueResult run_queue_impl(std::size_t producers, std::size_t consumers,
         remaining_sum += value;
     }
 
-    std::uint64_t produced_count = 0;
-    std::uint64_t push_sum = 0;
-    std::uint64_t push_retries = 0;
-    for (const auto& stats : prod_stats) {
-        produced_count += stats.count;
-        push_sum += stats.sum;
-        push_retries += stats.retries;
-    }
+    auto sum_stats = [](const auto& stats) {
+        WorkerStats total{};
+        for (const auto& entry : stats) {
+            total.count += entry.count;
+            total.sum += entry.sum;
+            total.retries += entry.retries;
+        }
+        return total;
+    };
+    const WorkerStats prod = sum_stats(prod_stats);
+    const WorkerStats cons = sum_stats(cons_stats);
 
-    std::uint64_t consumed_count = 0;
-    std::uint64_t pop_sum = 0;
-    std::uint64_t pop_retries = 0;
-    for (const auto& stats : cons_stats) {
-        consumed_count += stats.count;
-        pop_sum += stats.sum;
-        pop_retries += stats.retries;
-    }
-
-    if (produced_count != total || consumed_count != total) {
+    if (prod.count != total || cons.count != total) {
         throw std::logic_error("очередь потеряла или продублировала элементы");
     }
 
     return QueueResult{
-        .produced = produced_count,
-        .consumed = consumed_count,
-        .push_sum = push_sum,
-        .pop_sum = pop_sum,
+        .produced = prod.count,
+        .consumed = cons.count,
+        .push_sum = prod.sum,
+        .pop_sum = cons.sum,
         .remaining_sum = remaining_sum,
-        .push_retries = push_retries,
-        .pop_retries = pop_retries,
+        .push_retries = prod.retries,
+        .pop_retries = cons.retries,
         .capacity = queue.capacity(),
     };
 }
@@ -194,7 +188,7 @@ BoundsResult run_bounds(std::size_t requested) {
 
 FifoResult run_fifo(std::uint64_t items, std::size_t capacity) {
     BoundedMpmcQueue queue(capacity);
-    std::thread producer([&]() {
+    std::jthread producer([&]() {
         for (std::uint64_t index = 0; index < items; ++index) {
             const auto value = index + 1;
             while (!queue.try_push(value)) {

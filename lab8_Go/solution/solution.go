@@ -138,6 +138,31 @@ func SequentialReduceFloat(data []float64) float64 {
 	return sum
 }
 
+func sumFloatBlock(block []float64, kahan bool) (float64, float64) {
+	if !kahan {
+		return SequentialReduceFloat(block), 0
+	}
+	var sum, compensation float64
+	for _, value := range block {
+		sum, compensation = kahanAdd(sum, compensation, value)
+	}
+	return sum, compensation
+}
+
+func scanBlock(input, output []uint64, local uint64, mode ScanMode) {
+	if mode == Inclusive {
+		for i, value := range input {
+			local += value
+			output[i] = local
+		}
+		return
+	}
+	for i, value := range input {
+		output[i] = local
+		local += value
+	}
+}
+
 func integerBlockSums(data []uint64, threads int) ([]u64Slot, error) {
 	workers, err := workerCount(len(data), threads)
 	if err != nil {
@@ -158,19 +183,11 @@ func integerBlockSums(data []uint64, threads int) ([]u64Slot, error) {
 		go func(index int) {
 			defer wait.Done()
 			begin, end := blockRange(len(data), workers, index)
-			var localSum uint64
-			for _, value := range data[begin:end] {
-				localSum += value
-			}
-			partials[index].value = localSum
+			partials[index].value = SequentialReduce(data[begin:end])
 		}(index)
 	}
 	begin0, end0 := blockRange(len(data), workers, 0)
-	var localSum0 uint64
-	for _, value := range data[begin0:end0] {
-		localSum0 += value
-	}
-	partials[0].value = localSum0
+	partials[0].value = SequentialReduce(data[begin0:end0])
 	wait.Wait()
 	return partials, nil
 }
@@ -185,16 +202,7 @@ func floatBlockSums(data []float64, threads int, kahan bool) ([]doubleSlot, erro
 	}
 	partials := alignedSlots[doubleSlot](workers)
 	if workers == 1 {
-		if kahan {
-			var sum, compensation float64
-			for _, value := range data {
-				sum, compensation = kahanAdd(sum, compensation, value)
-			}
-			partials[0].sum = sum
-			partials[0].compensation = compensation
-		} else {
-			partials[0].sum = SequentialReduceFloat(data)
-		}
+		partials[0].sum, partials[0].compensation = sumFloatBlock(data, kahan)
 		return partials, nil
 	}
 
@@ -204,37 +212,11 @@ func floatBlockSums(data []float64, threads int, kahan bool) ([]doubleSlot, erro
 		go func(index int) {
 			defer wait.Done()
 			begin, end := blockRange(len(data), workers, index)
-			if kahan {
-				var localSum, localCompensation float64
-				for _, value := range data[begin:end] {
-					localSum, localCompensation = kahanAdd(localSum, localCompensation, value)
-				}
-				partials[index].sum = localSum
-				partials[index].compensation = localCompensation
-			} else {
-				var localSum float64
-				for _, value := range data[begin:end] {
-					localSum += value
-				}
-				partials[index].sum = localSum
-			}
+			partials[index].sum, partials[index].compensation = sumFloatBlock(data[begin:end], kahan)
 		}(index)
 	}
 	begin0, end0 := blockRange(len(data), workers, 0)
-	if kahan {
-		var localSum, localCompensation float64
-		for _, value := range data[begin0:end0] {
-			localSum, localCompensation = kahanAdd(localSum, localCompensation, value)
-		}
-		partials[0].sum = localSum
-		partials[0].compensation = localCompensation
-	} else {
-		var localSum float64
-		for _, value := range data[begin0:end0] {
-			localSum += value
-		}
-		partials[0].sum = localSum
-	}
+	partials[0].sum, partials[0].compensation = sumFloatBlock(data[begin0:end0], kahan)
 	wait.Wait()
 	return partials, nil
 }
@@ -307,18 +289,7 @@ func ScanParallel(input, output []uint64, threads int, mode ScanMode) error {
 	}
 
 	if workers == 1 {
-		local := partials[0].value
-		if mode == Inclusive {
-			for i, value := range input {
-				local += value
-				output[i] = local
-			}
-		} else {
-			for i, value := range input {
-				output[i] = local
-				local += value
-			}
-		}
+		scanBlock(input, output, partials[0].value, mode)
 		return nil
 	}
 
@@ -328,33 +299,11 @@ func ScanParallel(input, output []uint64, threads int, mode ScanMode) error {
 		go func(index int) {
 			defer wait.Done()
 			begin, end := blockRange(len(input), workers, index)
-			local := partials[index].value
-			if mode == Inclusive {
-				for i, value := range input[begin:end] {
-					local += value
-					output[begin+i] = local
-				}
-			} else {
-				for i, value := range input[begin:end] {
-					output[begin+i] = local
-					local += value
-				}
-			}
+			scanBlock(input[begin:end], output[begin:end], partials[index].value, mode)
 		}(index)
 	}
 	begin0, end0 := blockRange(len(input), workers, 0)
-	local0 := partials[0].value
-	if mode == Inclusive {
-		for i, value := range input[begin0:end0] {
-			local0 += value
-			output[begin0+i] = local0
-		}
-	} else {
-		for i, value := range input[begin0:end0] {
-			output[begin0+i] = local0
-			local0 += value
-		}
-	}
+	scanBlock(input[begin0:end0], output[begin0:end0], partials[0].value, mode)
 	wait.Wait()
 	return nil
 }
@@ -396,18 +345,18 @@ func finishBenchmark(n int, seconds float64) BenchmarkResult {
 	return result
 }
 
-func BenchmarkReduce(data []uint64, threads int) (BenchmarkResult, error) {
+func measureMedian(n, threads int, step func() (uint64, error)) (BenchmarkResult, error) {
 	if err := requirePositiveThreads(threads); err != nil {
 		return BenchmarkResult{}, err
 	}
-	sink, err := ReduceParallel(data, threads)
+	sink, err := step()
 	if err != nil {
 		return BenchmarkResult{}, err
 	}
 	samples := make([]float64, measuredRuns)
 	for run := range samples {
 		start := time.Now()
-		value, err := ReduceParallel(data, threads)
+		value, err := step()
 		if err != nil {
 			return BenchmarkResult{}, err
 		}
@@ -415,7 +364,13 @@ func BenchmarkReduce(data []uint64, threads int) (BenchmarkResult, error) {
 		samples[run] = time.Since(start).Seconds()
 	}
 	runtime.KeepAlive(sink)
-	return finishBenchmark(len(data), medianSeconds(samples)), nil
+	return finishBenchmark(n, medianSeconds(samples)), nil
+}
+
+func BenchmarkReduce(data []uint64, threads int) (BenchmarkResult, error) {
+	return measureMedian(len(data), threads, func() (uint64, error) {
+		return ReduceParallel(data, threads)
+	})
 }
 
 func BenchmarkScan(data []uint64, threads int) (BenchmarkResult, error) {
@@ -423,23 +378,15 @@ func BenchmarkScan(data []uint64, threads int) (BenchmarkResult, error) {
 		return BenchmarkResult{}, err
 	}
 	output := make([]uint64, len(data))
-	if err := ScanParallel(data, output, threads, Inclusive); err != nil {
-		return BenchmarkResult{}, err
-	}
-	runtime.KeepAlive(output)
-	samples := make([]float64, measuredRuns)
-	var sink uint64
-	for run := range samples {
-		start := time.Now()
+	result, err := measureMedian(len(data), threads, func() (uint64, error) {
 		if err := ScanParallel(data, output, threads, Inclusive); err != nil {
-			return BenchmarkResult{}, err
+			return 0, err
 		}
-		if len(output) != 0 {
-			sink ^= output[len(output)/2]
+		if len(output) == 0 {
+			return 0, nil
 		}
-		samples[run] = time.Since(start).Seconds()
-	}
-	runtime.KeepAlive(sink)
+		return output[len(output)/2], nil
+	})
 	runtime.KeepAlive(output)
-	return finishBenchmark(len(data), medianSeconds(samples)), nil
+	return result, err
 }

@@ -144,7 +144,7 @@ func (s *Stack) DrainSum() uint64 {
 func (s *Stack) DrainSumNaive() uint64 {
 	var sum uint64
 	limit := s.Allocated()
-	for i := uint64(0); i < limit; i++ {
+	for range limit {
 		value, ok := s.PopNaive()
 		if !ok {
 			break
