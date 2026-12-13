@@ -10,8 +10,6 @@ import (
 
 func usage() {
 	fmt.Fprint(os.Stderr, `Использование: harness <команда> [аргументы]
-
-Работа №9 поддерживает команды:
   info
   sort <n> <threads> <seed> [merge|sample|sequential]
   dataset <n> <threads> <random|sorted|reversed|equal|few-unique> [merge|sample|sequential]
@@ -20,46 +18,38 @@ func usage() {
 `)
 }
 
-func requireArgs(args []string, minimum, maximum int, usage string) error {
-	if len(args) < minimum || len(args) > maximum {
-		return fmt.Errorf("использование: harness %s", usage)
+func need(args []string, lo, hi int, u string) error {
+	if len(args) < lo || len(args) > hi {
+		return fmt.Errorf("использование: harness %s", u)
 	}
 	return nil
 }
 
 func parseSize(text, what string) (int, error) {
-	value, err := strconv.ParseUint(text, 10, strconv.IntSize-1)
+	v, err := strconv.ParseUint(text, 10, strconv.IntSize-1)
 	if err != nil {
-		return 0, fmt.Errorf("аргумент %s: ожидалось беззнаковое целое число, получено %q", what, text)
+		return 0, fmt.Errorf("аргумент %s: ожидалось целое число, получено %q", what, text)
 	}
-	return int(value), nil
+	return int(v), nil
 }
 
-func parseSeed(text string) (uint64, error) {
-	value, err := strconv.ParseUint(text, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("аргумент seed: ожидалось беззнаковое целое число, получено %q", text)
-	}
-	return value, nil
-}
-
-func optionalAlgorithm(args []string) (solution.Algorithm, error) {
+func parseAlg(args []string) (solution.Algorithm, error) {
 	if len(args) == 0 {
 		return solution.AlgorithmMerge, nil
 	}
 	return solution.ParseAlgorithm(args[0])
 }
 
-func printReport(report solution.SortReport) {
+func runSort(data []uint64, alg solution.Algorithm, threads int) error {
+	r, err := solution.SortAndCheck(data, alg, threads)
+	if err != nil {
+		return err
+	}
 	fmt.Printf(
 		"{\"sorted\":%t,\"checksum_ok\":%t,\"sum\":%d,\"expected_sum\":%d,\"xor\":%d,\"expected_xor\":%d}\n",
-		report.Sorted,
-		report.ChecksumOK,
-		report.Actual.Sum,
-		report.Expected.Sum,
-		report.Actual.Xor,
-		report.Expected.Xor,
+		r.Sorted, r.ChecksumOK, r.Actual.Sum, r.Expected.Sum, r.Actual.Xor, r.Expected.Xor,
 	)
+	return nil
 }
 
 func run(args []string) error {
@@ -67,125 +57,71 @@ func run(args []string) error {
 		usage()
 		return fmt.Errorf("не указана команда")
 	}
-	command, rest := args[0], args[1:]
-
-	switch command {
-	case "info":
-		if err := requireArgs(rest, 0, 0, "info"); err != nil {
+	cmd, rest := args[0], args[1:]
+	if cmd == "info" {
+		if err := need(rest, 0, 0, "info"); err != nil {
 			return err
 		}
 		fmt.Println(`{"lab":9,"language":"Go","algorithms":["merge","sample","sequential"]}`)
+		return nil
+	}
 
+	switch cmd {
+	case "sort", "dataset", "stress", "bench":
+	default:
+		usage()
+		return fmt.Errorf("неизвестная команда: %s", cmd)
+	}
+
+	lo, hi, u := 2, 3, cmd+" <n> <threads> [алгоритм]"
+	if cmd == "sort" {
+		lo, hi, u = 3, 4, "sort <n> <threads> <seed> [алгоритм]"
+	} else if cmd == "dataset" {
+		lo, hi, u = 3, 4, "dataset <n> <threads> <набор> [алгоритм]"
+	}
+	if err := need(rest, lo, hi, u); err != nil {
+		return err
+	}
+
+	n, err := parseSize(rest[0], "n")
+	if err != nil {
+		return err
+	}
+	threads, err := parseSize(rest[1], "threads")
+	if err != nil {
+		return err
+	}
+	alg, err := parseAlg(rest[lo:])
+	if err != nil {
+		return err
+	}
+
+	switch cmd {
 	case "sort":
-		if err := requireArgs(rest, 3, 4, "sort <n> <threads> <seed> [алгоритм]"); err != nil {
-			return err
-		}
-		n, err := parseSize(rest[0], "n")
+		seed, err := strconv.ParseUint(rest[2], 10, 64)
 		if err != nil {
-			return err
+			return fmt.Errorf("аргумент seed: ожидалось целое число, получено %q", rest[2])
 		}
-		threads, err := parseSize(rest[1], "threads")
-		if err != nil {
-			return err
-		}
-		seed, err := parseSeed(rest[2])
-		if err != nil {
-			return err
-		}
-		algorithm, err := optionalAlgorithm(rest[3:])
-		if err != nil {
-			return err
-		}
-		data := solution.GenerateDataset(n, solution.DatasetRandom, seed)
-		report, err := solution.SortAndCheck(data, algorithm, threads)
-		if err != nil {
-			return err
-		}
-		printReport(report)
-
+		return runSort(solution.GenerateDataset(n, solution.DatasetRandom, seed), alg, threads)
 	case "dataset":
-		if err := requireArgs(rest, 3, 4, "dataset <n> <threads> <набор> [алгоритм]"); err != nil {
-			return err
-		}
-		n, err := parseSize(rest[0], "n")
+		ds, err := solution.ParseDataset(rest[2])
 		if err != nil {
 			return err
 		}
-		threads, err := parseSize(rest[1], "threads")
-		if err != nil {
-			return err
-		}
-		dataset, err := solution.ParseDataset(rest[2])
-		if err != nil {
-			return err
-		}
-		algorithm, err := optionalAlgorithm(rest[3:])
-		if err != nil {
-			return err
-		}
-		data := solution.GenerateDataset(n, dataset, 777)
-		report, err := solution.SortAndCheck(data, algorithm, threads)
-		if err != nil {
-			return err
-		}
-		printReport(report)
-
+		return runSort(solution.GenerateDataset(n, ds, 777), alg, threads)
 	case "stress":
-		if err := requireArgs(rest, 2, 3, "stress <n> <threads> [алгоритм]"); err != nil {
-			return err
-		}
-		n, err := parseSize(rest[0], "n")
-		if err != nil {
-			return err
-		}
-		threads, err := parseSize(rest[1], "threads")
-		if err != nil {
-			return err
-		}
-		algorithm, err := optionalAlgorithm(rest[2:])
-		if err != nil {
-			return err
-		}
-		data := solution.GenerateDataset(n, solution.DatasetRandom, 777)
-		report, err := solution.SortAndCheck(data, algorithm, threads)
-		if err != nil {
-			return err
-		}
-		printReport(report)
-
-	case "bench":
-		if err := requireArgs(rest, 2, 3, "bench <n> <threads> [алгоритм]"); err != nil {
-			return err
-		}
-		n, err := parseSize(rest[0], "n")
-		if err != nil {
-			return err
-		}
-		threads, err := parseSize(rest[1], "threads")
-		if err != nil {
-			return err
-		}
-		algorithm, err := optionalAlgorithm(rest[2:])
-		if err != nil {
-			return err
-		}
-		result, err := solution.Benchmark(n, threads, algorithm, 777, 5)
+		return runSort(solution.GenerateDataset(n, solution.DatasetRandom, 777), alg, threads)
+	default:
+		r, err := solution.Benchmark(n, threads, alg, 777, 5)
 		if err != nil {
 			return err
 		}
 		fmt.Printf(
 			"{\"elements\":%d,\"seconds\":%.6f,\"elements_per_sec\":%.1f,\"sorted\":%t}\n",
-			result.Elements,
-			result.Seconds,
-			result.ElementsPerSec,
-			result.Sorted,
+			r.Elements, r.Seconds, r.ElementsPerSec, r.Sorted,
 		)
-
-	default:
-		usage()
-		return fmt.Errorf("неизвестная команда: %s", command)
+		return nil
 	}
-	return nil
 }
 
 func main() {
