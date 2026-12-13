@@ -75,7 +75,7 @@ pub fn expected_pipeline_checksum(items: u64, stages: usize) -> u64 {
 
 fn make_channels(stages: usize, cap: usize, scope: &TaskScope) -> Result<Vec<Arc<BoundedChannel<u64>>>, String> {
     if stages > MAX_STAGES {
-        return Err(format!("stages must be <= {MAX_STAGES}"));
+        return Err(format!("число стадий должно быть <= {MAX_STAGES}"));
     }
     Ok((0..=stages)
         .map(|_| {
@@ -135,10 +135,10 @@ pub fn check_channel(
     receivers: usize,
 ) -> Result<ChannelCheck, String> {
     if senders > MAX_WORKERS || receivers > MAX_WORKERS {
-        return Err(format!("workers must be <= {MAX_WORKERS}"));
+        return Err(format!("число потоков должно быть <= {MAX_WORKERS}"));
     }
     if senders > 0 && items > 0 && receivers == 0 {
-        return Err("need at least 1 receiver".into());
+        return Err("нужен хотя бы один получатель".into());
     }
 
     let ch = Arc::new(BoundedChannel::new(cap));
@@ -184,11 +184,13 @@ pub fn check_channel(
     }
 
     for h in send_handles {
-        h.join().unwrap();
+        h.join().map_err(|_| "поток отправителя завершился паникой".to_string())?;
     }
     let (mut received, mut sum, mut xr) = (0u64, 0u64, 0u64);
     for h in recv_handles {
-        let (c, s, x) = h.join().unwrap();
+        let (c, s, x) = h
+            .join()
+            .map_err(|_| "поток получателя завершился паникой".to_string())?;
         received += c;
         sum = sum.wrapping_add(s);
         xr ^= x;
@@ -297,7 +299,7 @@ pub fn run_cancel(stages: usize, hold_ms: u64) -> Result<CancelResult, String> {
 
 pub fn check_scope(children: usize, fail: bool) -> Result<ScopeCheck, String> {
     if children > MAX_WORKERS {
-        return Err(format!("children must be <= {MAX_WORKERS}"));
+        return Err(format!("число дочерних задач должно быть <= {MAX_WORKERS}"));
     }
     let mut scope = TaskScope::new();
     for i in 0..children {

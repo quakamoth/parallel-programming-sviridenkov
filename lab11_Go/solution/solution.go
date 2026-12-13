@@ -174,7 +174,7 @@ func bumpPeak(peak *atomic.Int64, cur int64) {
 
 func executeBatch(tasks uint64, threads int, trackPeak bool) (uint64, int, error) {
 	if threads <= 0 || threads > MaxThreads {
-		return 0, 0, fmt.Errorf("threads must be in [1, %d]", MaxThreads)
+		return 0, 0, fmt.Errorf("число потоков должно быть в [1, %d]", MaxThreads)
 	}
 	if tasks == 0 {
 		return 0, 0, nil
@@ -212,7 +212,7 @@ func executeBatch(tasks uint64, threads int, trackPeak bool) (uint64, int, error
 
 func CheckFuturePromise(waiters int) (FutureCheck, error) {
 	if waiters < 0 || waiters > 4096 {
-		return FutureCheck{}, errors.New("waiters must be in [0, 4096]")
+		return FutureCheck{}, errors.New("число ожидающих должно быть в [0, 4096]")
 	}
 	const expected uint64 = 0x123456789ABCDEF0
 

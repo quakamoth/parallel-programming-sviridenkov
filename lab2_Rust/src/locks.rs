@@ -4,6 +4,17 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::thread::{self, Thread};
 
+static SEED_GEN: AtomicU32 = AtomicU32::new(0x9E37_79B9);
+
+fn xorshift32(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
 pub struct SpinLock {
     locked: AtomicBool,
 }
@@ -19,13 +30,15 @@ impl SpinLock {
         if !self.locked.swap(true, Ordering::Acquire) {
             return;
         }
+        let mut rng = SEED_GEN.fetch_add(0x6D2B_79F5, Ordering::Relaxed) | 1;
         let mut backoff = 1u32;
         loop {
             while self.locked.load(Ordering::Relaxed) {
-                for _ in 0..backoff {
+                let delay = backoff + (xorshift32(&mut rng) % backoff);
+                for _ in 0..delay {
                     spin_loop();
                 }
-                backoff = (backoff * 2).min(512);
+                backoff = (backoff * 2).min(1024);
             }
             if !self.locked.swap(true, Ordering::Acquire) {
                 return;
@@ -54,7 +67,16 @@ pub struct ParkQueue {
     waiters: UnsafeCell<Vec<Option<(u64, Thread)>>>,
 }
 
+// SAFETY: все обращения к UnsafeCell<Vec<...>> сериализованы через `guard`.
 unsafe impl Sync for ParkQueue {}
+
+struct SpinGuard<'a>(&'a SpinLock);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
 
 impl ParkQueue {
     pub const fn new() -> Self {
@@ -67,9 +89,9 @@ impl ParkQueue {
 
     fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Option<(u64, Thread)>>) -> R) -> R {
         self.guard.lock();
-        let res = f(unsafe { &mut *self.waiters.get() });
-        self.guard.unlock();
-        res
+        let _guard = SpinGuard(&self.guard);
+        // SAFETY: `self.guard` захвачен на всё время выполнения `f` и снимется в Drop.
+        f(unsafe { &mut *self.waiters.get() })
     }
 
     fn push_current(&self) -> (usize, u64) {
@@ -257,16 +279,25 @@ impl RWLock {
     }
 
     pub fn read(&self) {
-        for _ in 0..SPIN_BEFORE_PARK {
+        loop {
+            for _ in 0..SPIN_BEFORE_PARK {
+                if self.try_read() {
+                    return;
+                }
+                if self.state.load(Ordering::Relaxed) & WRITER_BIT != 0 {
+                    break;
+                }
+                spin_loop();
+            }
+            let (slot, id) = self.queue.push_current();
+            fence(Ordering::SeqCst);
             if self.try_read() {
+                self.queue.remove(slot, id);
                 return;
             }
-            if self.state.load(Ordering::Relaxed) & WRITER_BIT != 0 {
-                break;
-            }
-            spin_loop();
+            thread::park();
+            self.queue.remove(slot, id);
         }
-        self.park_until(|| self.try_read());
     }
 
     pub fn read_unlock(&self) {
@@ -359,7 +390,10 @@ pub struct Locked<T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
+// SAFETY: доступ к `data` регулируется `RWLock`: чтение разделяется между потоками (`T: Sync`),
+// запись эксклюзивна (`T: Send`).
 unsafe impl<T: ?Sized + Send + Sync> Sync for Locked<T> {}
+// SAFETY: владение `Locked<T>` можно переносить между потоками, если `T: Send`.
 unsafe impl<T: ?Sized + Send> Send for Locked<T> {}
 
 impl<T> Locked<T> {
@@ -407,6 +441,7 @@ pub struct LockedReadGuard<'a, T: ?Sized> {
 impl<T: ?Sized> Deref for LockedReadGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
+        // SAFETY: активный `ReadGuard` гарантирует отсутствие конкурентных писателей.
         unsafe { &*self.lock.data.get() }
     }
 }
@@ -419,12 +454,14 @@ pub struct LockedWriteGuard<'a, T: ?Sized> {
 impl<T: ?Sized> Deref for LockedWriteGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
+        // SAFETY: активный `WriteGuard` гарантирует эксклюзивный доступ к `data`.
         unsafe { &*self.lock.data.get() }
     }
 }
 
 impl<T: ?Sized> DerefMut for LockedWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: активный `WriteGuard` гарантирует эксклюзивный изменяемый доступ к `data`.
         unsafe { &mut *self.lock.data.get() }
     }
 }

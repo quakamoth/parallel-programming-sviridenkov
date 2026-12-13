@@ -26,7 +26,7 @@ fn require_arity(
     usage: &str,
 ) -> Result<(), String> {
     if args.len() < minimum || args.len() > maximum {
-        Err(format!("usage: {usage}"))
+        Err(format!("использование: {usage}"))
     } else {
         Ok(())
     }
@@ -45,7 +45,7 @@ fn parse_size(text: &str, what: &str) -> Result<usize, String> {
 fn parse_threads(text: &str) -> Result<usize, String> {
     let threads = parse_size(text, "threads")?;
     if threads == 0 {
-        Err("threads must be positive".into())
+        Err("число потоков должно быть больше нуля".into())
     } else {
         Ok(threads)
     }
@@ -55,7 +55,7 @@ fn parse_scan_mode(text: &str) -> Result<ScanMode, String> {
     match text {
         "inclusive" => Ok(ScanMode::Inclusive),
         "exclusive" => Ok(ScanMode::Exclusive),
-        _ => Err("scan mode must be inclusive or exclusive".into()),
+        _ => Err("режим scan: ожидалось inclusive или exclusive".into()),
     }
 }
 
@@ -69,7 +69,7 @@ fn print_reduce_benchmark(result: BenchmarkResult, n: usize) {
 fn run(args: &[String]) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         usage();
-        return Err("command is required; use info".into());
+        return Err("не указана команда (попробуйте info)".into());
     };
     let rest = &args[1..];
 
@@ -98,7 +98,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let kahan = match rest.get(2).map(String::as_str) {
                 None | Some("naive") => false,
                 Some("kahan") => true,
-                Some(_) => return Err("mode must be naive or kahan".into()),
+                Some(_) => return Err("режим: ожидалось naive или kahan".into()),
             };
             let data = make_float_data(n);
             let parallel = reduce_parallel_float(&data, threads, kahan)?;
@@ -153,7 +153,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         other => {
             usage();
-            return Err(format!("unknown command: {other}"));
+            return Err(format!("неизвестная команда: {other}"));
         }
     }
     Ok(())

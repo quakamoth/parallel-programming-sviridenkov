@@ -3,6 +3,8 @@ use std::hint::spin_loop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, Thread};
 
+static SEED_GEN: AtomicU32 = AtomicU32::new(0x9E37_79B9);
+
 pub struct SpinLock {
     locked: AtomicBool,
 }
@@ -20,7 +22,7 @@ impl SpinLock {
         }
 
         let mut backoff = 1u32;
-        let mut rng = 0x9E37_79B9u32;
+        let mut rng = SEED_GEN.fetch_add(0x6D2B_79F5, Ordering::Relaxed) | 1;
         loop {
             while self.locked.load(Ordering::Relaxed) {
                 spin_loop();
@@ -62,6 +64,7 @@ pub struct ParkQueue {
     waiters: UnsafeCell<Vec<Option<(u64, Thread)>>>,
 }
 
+// SAFETY: доступ к `waiters` всегда сериализован через `guard`.
 unsafe impl Sync for ParkQueue {}
 
 impl ParkQueue {

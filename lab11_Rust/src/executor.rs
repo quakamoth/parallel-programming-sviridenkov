@@ -36,7 +36,7 @@ struct Task {
 impl TaskQueue {
     fn push(&self, task: Arc<Task>) {
         let wake = {
-            let mut q = self.state.lock().unwrap();
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopping {
                 return;
             }
@@ -53,7 +53,7 @@ impl TaskQueue {
             return;
         }
         let wake = {
-            let mut q = self.state.lock().unwrap();
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopping {
                 return;
             }
@@ -73,7 +73,7 @@ impl Wake for Task {
 
     fn wake_by_ref(self: &Arc<Self>) {
         let enqueue = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match inner.1 {
                 State::Idle => {
                     inner.1 = State::Queued;
@@ -166,7 +166,7 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         {
-            let mut q = self.queue.state.lock().unwrap();
+            let mut q = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
             q.stopping = true;
         }
         self.queue.cv.notify_all();
@@ -179,10 +179,10 @@ impl Drop for Executor {
 fn worker_loop(queue: Arc<TaskQueue>) {
     loop {
         let task = {
-            let mut q = queue.state.lock().unwrap();
+            let mut q = queue.state.lock().unwrap_or_else(|e| e.into_inner());
             while !q.stopping && q.items.is_empty() {
                 q.idle += 1;
-                q = queue.cv.wait(q).unwrap();
+                q = queue.cv.wait(q).unwrap_or_else(|e| e.into_inner());
                 q.idle -= 1;
             }
             match q.items.pop_front() {
@@ -192,7 +192,7 @@ fn worker_loop(queue: Arc<TaskQueue>) {
         };
 
         let mut fut = {
-            let mut inner = task.inner.lock().unwrap();
+            let mut inner = task.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.1 == State::Done {
                 continue;
             }
@@ -206,12 +206,12 @@ fn worker_loop(queue: Arc<TaskQueue>) {
         let waker = Waker::from(Arc::clone(&task));
         let mut cx = Context::from_waker(&waker);
         if fut.as_mut().poll(&mut cx).is_ready() {
-            task.inner.lock().unwrap().1 = State::Done;
+            task.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = State::Done;
             continue;
         }
 
         let requeue = {
-            let mut inner = task.inner.lock().unwrap();
+            let mut inner = task.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.0 = Some(fut);
             if inner.1 == State::Notified {
                 inner.1 = State::Queued;
@@ -234,7 +234,7 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
             self.wake_by_ref();
         }
         fn wake_by_ref(self: &Arc<Self>) {
-            *self.0.lock().unwrap() = true;
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
             self.1.notify_one();
         }
     }
@@ -248,9 +248,9 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
         if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
             return out;
         }
-        let mut woken = flag.0.lock().unwrap();
+        let mut woken = flag.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*woken {
-            woken = flag.1.wait(woken).unwrap();
+            woken = flag.1.wait(woken).unwrap_or_else(|e| e.into_inner());
         }
         *woken = false;
     }

@@ -65,8 +65,11 @@ pub struct BoundedMpmcQueue {
     cells: Box<[Cell]>,
 }
 
+// SAFETY: очередь хранит `u64` (Copy + Send), а доступ к `Cell::value`
+// строго упорядочен протоколом `sequence` (Acquire/Release) и CAS на `enqueue`/`dequeue`.
 unsafe impl Send for BoundedMpmcQueue {}
-
+// SAFETY: протокол Выюкова гарантирует, что в каждый момент к конкретному `Cell::value`
+// обращается ровно один поток (либо производитель после CAS `enqueue`, либо потребитель после CAS `dequeue`).
 unsafe impl Sync for BoundedMpmcQueue {}
 
 impl BoundedMpmcQueue {
@@ -107,6 +110,8 @@ impl BoundedMpmcQueue {
                         )
                         .is_ok()
                     {
+                        // SAFETY: CAS на `enqueue` закрепил позицию `position` эксклюзивно за этим потоком,
+                        // а Acquire-чтение `sequence == position` синхронизировалось с завершением предыдущего чтения.
                         unsafe {
                             *cell.value.get() = value;
                         }
@@ -144,6 +149,8 @@ impl BoundedMpmcQueue {
                         )
                         .is_ok()
                     {
+                        // SAFETY: CAS на `dequeue` закрепил позицию `position` за этим потоком,
+                        // а Acquire-чтение `sequence == position + 1` гарантирует видимость записи производителя.
                         unsafe {
                             *value = *cell.value.get();
                         }
@@ -171,6 +178,7 @@ impl BoundedMpmcQueue {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
+                    // SAFETY: CAS `SINGLE_EMPTY -> SINGLE_WRITING` дал эксклюзивное владение единственной ячейкой.
                     unsafe {
                         *cell.value.get() = value;
                     }
@@ -193,6 +201,7 @@ impl BoundedMpmcQueue {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
+                    // SAFETY: CAS `SINGLE_FULL -> SINGLE_READING` дал эксклюзивное владение единственной ячейкой.
                     unsafe {
                         *value = *cell.value.get();
                     }

@@ -36,7 +36,7 @@ struct Block {
 
 void require_positive_threads(std::size_t threads) {
     if (threads == 0) {
-        throw std::invalid_argument("threads must be positive");
+        throw std::invalid_argument("число потоков должно быть больше нуля");
     }
 }
 
@@ -227,7 +227,7 @@ void scan_parallel(std::span<const std::uint64_t> input,
                    ScanMode mode) {
     require_positive_threads(threads);
     if (input.size() != output.size()) {
-        throw std::invalid_argument("input and output sizes must match");
+        throw std::invalid_argument("размеры входного и выходного массивов должны совпадать");
     }
 
     const std::size_t workers = worker_count(input.size(), threads);

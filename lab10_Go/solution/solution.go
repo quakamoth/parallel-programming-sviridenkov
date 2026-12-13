@@ -195,10 +195,10 @@ type fibScheduler struct {
 
 func newFibScheduler(n uint32, threads int, mode SchedulerMode) (*fibScheduler, error) {
 	if threads < 1 || threads > MaxThreads {
-		return nil, fmt.Errorf("threads must be in [1, %d]", MaxThreads)
+		return nil, fmt.Errorf("число потоков должно быть в [1, %d]", MaxThreads)
 	}
 	if n > 93 {
-		return nil, errors.New("fib(n) overflows uint64 for n > 93")
+		return nil, errors.New("fib(n) переполняет uint64 при n > 93")
 	}
 	s := &fibScheduler{
 		n:       n,
@@ -268,6 +268,7 @@ func (s *fibScheduler) nextTask(w int, rng *uint64) (uint32, bool) {
 
 func (s *fibScheduler) workerLoop(idx int) {
 	rng := uint64(0x9E3779B97F4A7C15) ^ (uint64(idx+1) * 0xD1B54A32D192ED03)
+	// Барьер холодного старта: даёт всем воркерам успеть подключиться на коротких деревьях.
 	if s.startup {
 		for s.pending.Load() != 0 {
 			if t, ok := s.nextTask(idx, &rng); ok {
@@ -358,7 +359,7 @@ func (s *fibScheduler) run() FibResult {
 
 func CheckDeque(operations uint64) (DequeCheck, error) {
 	if operations > MaxItems {
-		return DequeCheck{}, fmt.Errorf("operations must be <= %d", MaxItems)
+		return DequeCheck{}, fmt.Errorf("число операций должно быть <= %d", MaxItems)
 	}
 	q := NewWorkStealingDeque(16)
 	initCap := q.Capacity()
@@ -377,7 +378,7 @@ func CheckDeque(operations uint64) (DequeCheck, error) {
 
 func CheckSteal(thieves, items uint64) (StealCheck, error) {
 	if thieves > MaxThieves || items > MaxItems {
-		return StealCheck{}, errors.New("thieves/items out of bounds")
+		return StealCheck{}, errors.New("число воров или элементов вне допустимого диапазона")
 	}
 	q := NewWorkStealingDeque(16)
 	seen := make([]atomic.Uint32, int(items))
@@ -488,7 +489,7 @@ func BenchFib(n uint32, threads int, mode SchedulerMode) (FibBench, error) {
 		return FibBench{}, err
 	}
 	if !warm.Correct {
-		return FibBench{}, errors.New("bench warmup failed")
+		return FibBench{}, errors.New("прогрев бенчмарка не прошёл")
 	}
 	type sample struct {
 		sec float64
@@ -500,7 +501,7 @@ func BenchFib(n uint32, threads int, mode SchedulerMode) (FibBench, error) {
 		r, err := RunFib(n, threads, mode)
 		sec := time.Since(t0).Seconds()
 		if err != nil || !r.Correct {
-			return FibBench{}, errors.New("bench run failed")
+			return FibBench{}, errors.New("прогон бенчмарка завершился с ошибкой")
 		}
 		samples[i] = sample{sec, r}
 	}
@@ -510,12 +511,12 @@ func BenchFib(n uint32, threads int, mode SchedulerMode) (FibBench, error) {
 
 func BenchmarkPair(n uint32, threads, rounds int) (BenchPair, error) {
 	if rounds <= 0 {
-		return BenchPair{}, errors.New("rounds must be positive")
+		return BenchPair{}, errors.New("число раундов должно быть больше нуля")
 	}
 	for _, m := range []SchedulerMode{ModeWorkStealing, ModeShared} {
 		w, err := RunFib(n, threads, m)
 		if err != nil || !w.Correct {
-			return BenchPair{}, errors.New("pair warmup failed")
+			return BenchPair{}, errors.New("прогрев парного бенчмарка не прошёл")
 		}
 	}
 	type sample struct {
@@ -535,7 +536,7 @@ func BenchmarkPair(n uint32, threads, rounds int) (BenchPair, error) {
 			r, err := RunFib(n, threads, m)
 			secs[i] = time.Since(t0).Seconds()
 			if err != nil || !r.Correct {
-				return BenchPair{}, errors.New("pair run failed")
+				return BenchPair{}, errors.New("прогон парного бенчмарка завершился с ошибкой")
 			}
 			if m == ModeWorkStealing {
 				wsS = append(wsS, sample{secs[i], r})

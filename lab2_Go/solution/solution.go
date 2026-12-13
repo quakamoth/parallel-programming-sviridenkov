@@ -14,16 +14,29 @@ type SpinLock struct {
 	_      [cacheLine - 1]byte
 }
 
+var spinSeed atomic.Uint32
+
+func xorshift32(state *uint32) uint32 {
+	x := *state
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	*state = x
+	return x
+}
+
 func (s *SpinLock) Lock() {
 	if !s.locked.Swap(true) {
 		return
 	}
-	for backoff := 1; ; {
+	rng := spinSeed.Add(0x6D2B79F5) | 1
+	for backoff := uint32(1); ; {
 		for s.locked.Load() {
-			for range backoff {
+			delay := backoff + xorshift32(&rng)%backoff
+			for range delay {
 				runtime.Gosched()
 			}
-			if backoff < 64 {
+			if backoff < 1024 {
 				backoff *= 2
 			}
 		}
@@ -184,16 +197,24 @@ func (r *RWLock) parkUntil(tryAcquire func() bool) {
 }
 
 func (r *RWLock) RLock() {
-	for range spinBeforePark {
+	for {
+		for range spinBeforePark {
+			if r.TryRLock() {
+				return
+			}
+			if r.state.Load()&writerBit != 0 {
+				break
+			}
+			runtime.Gosched()
+		}
+		slot, ch := r.queue.Push()
 		if r.TryRLock() {
+			r.queue.Remove(slot, ch)
 			return
 		}
-		if r.state.Load()&writerBit != 0 {
-			break
-		}
-		runtime.Gosched()
+		r.queue.Park(ch)
+		r.queue.Remove(slot, ch)
 	}
-	r.parkUntil(r.TryRLock)
 }
 
 func (r *RWLock) RUnlock() {

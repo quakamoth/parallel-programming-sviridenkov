@@ -37,12 +37,12 @@ constexpr std::size_t kMaxItems = 10'000'000;
 
 std::size_t round_pow2(std::size_t req) {
     if (req == 0) {
-        throw std::invalid_argument("deque capacity must be positive");
+        throw std::invalid_argument("ёмкость дека должна быть больше нуля");
     }
     std::size_t cap = 1;
     while (cap < req) {
         if (cap > std::numeric_limits<std::size_t>::max() / 2) {
-            throw std::length_error("deque capacity overflow");
+            throw std::length_error("переполнение ёмкости дека");
         }
         cap *= 2;
     }
@@ -51,10 +51,10 @@ std::size_t round_pow2(std::size_t req) {
 
 void check_fib_args(std::uint32_t n, std::size_t threads) {
     if (threads == 0 || threads > kMaxThreads) {
-        throw std::invalid_argument("threads must be in [1, 256]");
+        throw std::invalid_argument("число потоков должно быть в [1, 256]");
     }
     if (n > 93) {
-        throw std::invalid_argument("fib(n) overflows uint64 for n > 93");
+        throw std::invalid_argument("fib(n) переполняет uint64 при n > 93");
     }
 }
 
@@ -205,6 +205,8 @@ private:
     }
 
     void worker_loop(std::size_t idx) {
+        // Барьер холодного старта: на малых деревьях (например, fib(34) на 16 потоках)
+        // даёт всем потокам успеть подключиться к работе до того, как один воркер съест дерево.
         if (startup_enabled_) {
             while (pending_.load(std::memory_order_acquire) != 0) {
                 if (auto t = next_task(idx)) {
@@ -274,7 +276,7 @@ void WorkStealingDeque<T>::grow(std::size_t bottom, std::size_t need) {
     while (new_cap <= size || new_cap - size < need) {
         if (new_cap > std::numeric_limits<std::size_t>::max() / 2) {
             growing_.store(false, std::memory_order_release);
-            throw std::length_error("deque cannot grow further");
+            throw std::length_error("дек не может расти дальше");
         }
         new_cap *= 2;
     }
@@ -412,7 +414,7 @@ std::size_t WorkStealingDeque<T>::capacity() const {
 
 std::uint64_t fib_seq(std::uint32_t n) {
     if (n > 93) {
-        throw std::invalid_argument("fib(n) overflows uint64 for n > 93");
+        throw std::invalid_argument("fib(n) переполняет uint64 при n > 93");
     }
     if (n <= 1) {
         return n;
@@ -426,7 +428,7 @@ std::uint64_t fib_seq(std::uint32_t n) {
 
 std::uint64_t fib_task_count(std::uint32_t n) {
     if (n > 93) {
-        throw std::invalid_argument("fib(n) overflows uint64 for n > 93");
+        throw std::invalid_argument("fib(n) переполняет uint64 при n > 93");
     }
     std::uint64_t a = 1, b = 1;
     for (std::uint32_t i = n; i > kSeqThreshold; --i) {
@@ -437,7 +439,7 @@ std::uint64_t fib_task_count(std::uint32_t n) {
 
 DequeCheck check_deque(std::size_t operations) {
     if (operations > kMaxItems) {
-        throw std::invalid_argument("operations must be <= 10000000");
+        throw std::invalid_argument("число операций должно быть <= 10000000");
     }
     WorkStealingDeque<int> q(kInitCap);
     const std::size_t init_cap = q.capacity();
@@ -460,7 +462,7 @@ DequeCheck check_deque(std::size_t operations) {
 
 StealCheck check_steal(std::size_t thieves, std::size_t items) {
     if (thieves > kMaxThieves || items > kMaxItems) {
-        throw std::invalid_argument("thieves/items out of bounds");
+        throw std::invalid_argument("число воров или элементов вне допустимого диапазона");
     }
 
     WorkStealingDeque<std::size_t> q(kInitCap);

@@ -49,7 +49,7 @@ type benchmarkOutput struct {
 
 func requireArity(args []string, minimum, maximum int, usage string) error {
 	if len(args) < minimum || len(args) > maximum {
-		return fmt.Errorf("usage: %s", usage)
+		return fmt.Errorf("использование: %s", usage)
 	}
 	return nil
 }
@@ -71,7 +71,7 @@ func parseThreads(text string) (int, error) {
 		return 0, err
 	}
 	if threads == 0 {
-		return 0, fmt.Errorf("threads must be positive")
+		return 0, fmt.Errorf("число потоков должно быть больше нуля")
 	}
 	return threads, nil
 }
@@ -83,7 +83,7 @@ func parseScanMode(text string) (solution.ScanMode, error) {
 	case "exclusive":
 		return solution.Exclusive, nil
 	default:
-		return solution.Inclusive, fmt.Errorf("scan mode must be inclusive or exclusive")
+		return solution.Inclusive, fmt.Errorf("режим scan: ожидалось inclusive или exclusive")
 	}
 }
 
@@ -95,7 +95,7 @@ func writeJSON(stdout io.Writer, value any) error {
 
 func run(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("command is required; use info")
+		return fmt.Errorf("не указана команда (попробуйте info)")
 	}
 	command, rest := args[0], args[1:]
 
@@ -147,7 +147,7 @@ func run(args []string, stdout io.Writer) error {
 			case "kahan":
 				kahan = true
 			default:
-				return fmt.Errorf("mode must be naive or kahan")
+				return fmt.Errorf("режим: ожидалось naive или kahan")
 			}
 		}
 		data := solution.MakeFloatData(n)
@@ -234,7 +234,7 @@ func run(args []string, stdout io.Writer) error {
 		return writeJSON(stdout, benchmarkOutput{n, result.Seconds, result.ElementsPerSec})
 
 	default:
-		return fmt.Errorf("unknown command: %s", command)
+		return fmt.Errorf("неизвестная команда: %s", command)
 	}
 }
 

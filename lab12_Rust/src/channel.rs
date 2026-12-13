@@ -45,11 +45,11 @@ impl<T> BoundedChannel<T> {
     }
 
     pub fn send(&self, value: T) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if self.capacity == 0 {
             while !matches!(g.rv, Rendezvous::Idle) && !g.closed {
                 g.waiting_senders += 1;
-                g = self.not_full.wait(g).unwrap();
+                g = self.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
                 g.waiting_senders -= 1;
             }
             if g.closed {
@@ -65,7 +65,7 @@ impl<T> BoundedChannel<T> {
             }
             while matches!(g.rv, Rendezvous::Offered { .. }) && !g.closed {
                 g.waiting_senders += 1;
-                g = self.not_full.wait(g).unwrap();
+                g = self.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
                 g.waiting_senders -= 1;
             }
             let delivered = matches!(
@@ -81,7 +81,7 @@ impl<T> BoundedChannel<T> {
         while g.buffer.len() == self.capacity && !g.closed {
             g.send_blocks += 1;
             g.waiting_senders += 1;
-            g = self.not_full.wait(g).unwrap();
+            g = self.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
             g.waiting_senders -= 1;
         }
         if g.closed {
@@ -95,7 +95,7 @@ impl<T> BoundedChannel<T> {
     }
 
     pub fn try_send(&self, value: T) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed {
             return false;
         }
@@ -121,11 +121,11 @@ impl<T> BoundedChannel<T> {
     }
 
     pub fn receive(&self) -> Option<T> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if self.capacity == 0 {
             while !matches!(g.rv, Rendezvous::Offered { .. }) && !g.closed {
                 g.waiting_receivers += 1;
-                g = self.not_empty.wait(g).unwrap();
+                g = self.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
                 g.waiting_receivers -= 1;
             }
             return self.pop_locked(&mut g);
@@ -133,7 +133,7 @@ impl<T> BoundedChannel<T> {
 
         while g.buffer.is_empty() && !g.closed {
             g.waiting_receivers += 1;
-            g = self.not_empty.wait(g).unwrap();
+            g = self.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
             g.waiting_receivers -= 1;
         }
         // Дренируем остаток буфера до проверки closed.
@@ -141,7 +141,7 @@ impl<T> BoundedChannel<T> {
     }
 
     pub fn try_receive(&self) -> Option<T> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.pop_locked(&mut g)
     }
 
@@ -170,17 +170,17 @@ impl<T> BoundedChannel<T> {
     }
 
     pub fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
 
     pub fn send_blocks(&self) -> usize {
-        self.inner.lock().unwrap().send_blocks
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).send_blocks
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.lock().unwrap().closed
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 }

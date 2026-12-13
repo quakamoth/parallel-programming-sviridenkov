@@ -211,7 +211,7 @@ pub fn generate_dataset(n: usize, dataset: Dataset, seed: u64) -> Vec<u64> {
 
 pub fn sort_in_place(data: &mut [u64], algorithm: Algorithm, threads: usize) -> Result<(), String> {
     if threads == 0 {
-        return Err("threads must be positive".into());
+        return Err("число потоков должно быть больше нуля".into());
     }
     match algorithm {
         Algorithm::Sequential => data.sort_unstable(),
@@ -261,14 +261,14 @@ pub fn benchmark(
     repeats: usize,
 ) -> Result<BenchmarkResult, String> {
     if threads == 0 || repeats == 0 {
-        return Err("threads and repeats must be positive".into());
+        return Err("число потоков и повторов должно быть больше нуля".into());
     }
     let orig = generate_dataset(n, Dataset::Random, seed);
     let expected = checksums(&orig);
     let mut warm = orig.clone();
     let w = sort_and_check(&mut warm, algorithm, threads)?;
     if !w.sorted || !w.checksum_ok {
-        return Err("benchmark warmup failed".into());
+        return Err("прогрев бенчмарка завершился с ошибкой".into());
     }
 
     let mut times = Vec::with_capacity(repeats);
@@ -278,7 +278,7 @@ pub fn benchmark(
         sort_in_place(&mut data, algorithm, threads)?;
         times.push(t0.elapsed().as_secs_f64());
         if !is_sorted(&data) || checksums(&data) != expected {
-            return Err("benchmark verification failed".into());
+            return Err("проверка результата бенчмарка не прошла".into());
         }
     }
     times.sort_by(f64::total_cmp);

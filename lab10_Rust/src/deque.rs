@@ -54,7 +54,11 @@ pub struct WorkStealingDeque {
     rings: UnsafeCell<Vec<*mut Ring>>,
 }
 
+// SAFETY: все разделяемые поля атомарны, а `rings` мутируется только владельцем
+// (по контракту unsafe-методов push/push_pair/pop) или при эксклюзивном `&mut self` в Drop.
 unsafe impl Send for WorkStealingDeque {}
+// SAFETY: конкурентный доступ из других потоков ограничен `steal`/`empty`/`capacity`,
+// которые читают только атомики и неизменяемые старые буферы `Ring`.
 unsafe impl Sync for WorkStealingDeque {}
 
 impl WorkStealingDeque {
@@ -77,8 +81,11 @@ impl WorkStealingDeque {
     }
 
     fn grow(&self, bottom: usize, need: usize) {
+        // SAFETY: `grow` вызывается только из owner-методов (`push`/`push_pair`),
+        // которые по контракту не имеют конкурентного доступа к `rings`.
         let rings = unsafe { &mut *self.rings.get() };
-        let old_ring = unsafe { &**rings.last().unwrap() };
+        // SAFETY: `rings` инициализируется одним валидным `Box::into_raw(Ring)` и не пустеет до `Drop`.
+        let old_ring = unsafe { &**rings.last().expect("deque always has at least one ring") };
         let old_cap = old_ring.mask + 1;
 
         self.growing.store(true, Ordering::SeqCst);
@@ -86,7 +93,7 @@ impl WorkStealingDeque {
             thread::yield_now();
         }
         let top = self.top.load(Ordering::SeqCst);
-        let size = bottom - top;
+        let size = bottom.wrapping_sub(top);
         if size <= old_cap && old_cap - size >= need {
             self.growing.store(false, Ordering::Release);
             return;
@@ -94,9 +101,11 @@ impl WorkStealingDeque {
 
         let new_cap = (size + need).max(old_cap * 2).next_power_of_two();
         let new_ring = Box::new(Ring::new(new_cap));
-        for i in top..bottom {
+        let mut i = top;
+        while i != bottom {
             let v = old_ring.slots[i & old_ring.mask].load(Ordering::Relaxed);
             new_ring.slots[i & new_ring.mask].store(v, Ordering::Relaxed);
+            i = i.wrapping_add(1);
         }
         let ptr = Box::into_raw(new_ring);
         rings.push(ptr);
@@ -105,9 +114,11 @@ impl WorkStealingDeque {
     }
 
     fn ensure_ring(&self, bottom: usize, top: usize, need: usize) -> &Ring {
+        // SAFETY: `active` указывает на валидный `Ring`, удерживаемый в `self.rings` до `Drop`.
         let ring = unsafe { &*self.active.load(Ordering::Relaxed) };
-        if bottom - top + need > ring.mask + 1 {
+        if bottom.wrapping_sub(top) + need > ring.mask + 1 {
             self.grow(bottom, need);
+            // SAFETY: после `grow` `active` указывает на новый `Ring`, сохранённый в `self.rings`.
             return unsafe { &*self.active.load(Ordering::Relaxed) };
         }
         ring
@@ -120,7 +131,7 @@ impl WorkStealingDeque {
         let t = self.top.load(Ordering::Acquire);
         let ring = self.ensure_ring(b, t, 1);
         ring.slots[b & ring.mask].store(value, Ordering::Relaxed);
-        self.bottom.store(b + 1, Ordering::Release);
+        self.bottom.store(b.wrapping_add(1), Ordering::Release);
     }
 
     /// # Safety
@@ -130,8 +141,8 @@ impl WorkStealingDeque {
         let t = self.top.load(Ordering::Acquire);
         let ring = self.ensure_ring(b, t, 2);
         ring.slots[b & ring.mask].store(first, Ordering::Relaxed);
-        ring.slots[(b + 1) & ring.mask].store(second, Ordering::Relaxed);
-        self.bottom.store(b + 2, Ordering::Release);
+        ring.slots[b.wrapping_add(1) & ring.mask].store(second, Ordering::Relaxed);
+        self.bottom.store(b.wrapping_add(2), Ordering::Release);
     }
 
     /// # Safety
@@ -141,14 +152,15 @@ impl WorkStealingDeque {
         if old_b == 0 {
             return None;
         }
-        let b = old_b - 1;
+        let b = old_b.wrapping_sub(1);
         self.bottom.store(b, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         let t = self.top.load(Ordering::Relaxed);
-        if t > b {
-            self.bottom.store(b + 1, Ordering::Relaxed);
+        if (b.wrapping_sub(t) as isize) < 0 {
+            self.bottom.store(old_b, Ordering::Relaxed);
             return None;
         }
+        // SAFETY: `active` валиден на время жизни `self`, старые кольца не освобождаются до `Drop`.
         let ring = unsafe { &*self.active.load(Ordering::Relaxed) };
         let val = ring.slots[b & ring.mask].load(Ordering::Relaxed);
         if t != b {
@@ -156,9 +168,9 @@ impl WorkStealingDeque {
         }
         let won = self
             .top
-            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(t, t.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
-        self.bottom.store(b + 1, Ordering::Relaxed);
+        self.bottom.store(old_b, Ordering::Relaxed);
         won.then_some(val)
     }
 
@@ -180,11 +192,12 @@ impl WorkStealingDeque {
             return self.abort();
         }
 
+        // SAFETY: `active` опубликован с `Release` после инициализации слотов и живёт до `Drop`.
         let ring = unsafe { &*self.active.load(Ordering::Acquire) };
         let t = self.top.load(Ordering::Acquire);
         fence(Ordering::SeqCst);
         let b = self.bottom.load(Ordering::Acquire);
-        if t >= b {
+        if (b.wrapping_sub(t) as isize) <= 0 {
             self.empty_steals.fetch_add(1, Ordering::Relaxed);
             return StealResult {
                 status: StealStatus::Empty,
@@ -195,7 +208,7 @@ impl WorkStealingDeque {
         let val = ring.slots[t & ring.mask].load(Ordering::Acquire);
         if self
             .top
-            .compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(t, t.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return self.abort();
@@ -216,22 +229,27 @@ impl WorkStealingDeque {
     }
 
     pub fn empty(&self) -> bool {
-        self.top.load(Ordering::Acquire) >= self.bottom.load(Ordering::Acquire)
+        let t = self.top.load(Ordering::Acquire);
+        let b = self.bottom.load(Ordering::Acquire);
+        (b.wrapping_sub(t) as isize) <= 0
     }
 
     pub fn capacity(&self) -> usize {
+        // SAFETY: `active` всегда указывает на инициализированный `Ring` в `self.rings`.
         unsafe { (&*self.active.load(Ordering::Acquire)).mask + 1 }
     }
 
     /// # Safety
     /// Вызывать без конкурентного `grow`.
     pub unsafe fn growth_count(&self) -> usize {
+        // SAFETY: вызывающий гарантирует отсутствие конкурентного `grow`.
         unsafe { (*self.rings.get()).len() - 1 }
     }
 
     /// # Safety
     /// Вызывать без конкурентного `grow`.
     pub unsafe fn retained_buffers(&self) -> usize {
+        // SAFETY: вызывающий гарантирует отсутствие конкурентного `grow`.
         unsafe { (*self.rings.get()).len() }
     }
 
@@ -255,6 +273,8 @@ impl WorkStealingDeque {
 impl Drop for WorkStealingDeque {
     fn drop(&mut self) {
         for ptr in self.rings.get_mut().drain(..) {
+            // SAFETY: при `Drop` у нас эксклюзивное владение деком, и каждый `ptr`
+            // был создан один раз через `Box::into_raw`.
             unsafe { drop(Box::from_raw(ptr)) };
         }
     }
@@ -269,10 +289,12 @@ mod tests {
     fn abort_is_distinct_from_empty() {
         let q = WorkStealingDeque::new(16);
         assert_eq!(q.steal().status, StealStatus::Empty);
+        // SAFETY: один поток-владелец в тесте.
         unsafe { q.push(7) };
         q.growing.store(true, Ordering::SeqCst);
         assert_eq!(q.steal(), StealResult { status: StealStatus::Abort, value: None });
         q.growing.store(false, Ordering::Release);
+        // SAFETY: один поток-владелец в тесте.
         assert_eq!(unsafe { q.pop() }, Some(7));
         assert_eq!(q.steal().status, StealStatus::Empty);
     }
@@ -280,6 +302,7 @@ mod tests {
     #[test]
     fn growth_retains_all_distinct_buffers() {
         let q = WorkStealingDeque::new(16);
+        // SAFETY: однопоточный тест, владелец один и конкурентного `grow` нет.
         unsafe {
             for v in 1..=10_000 {
                 q.push(v);

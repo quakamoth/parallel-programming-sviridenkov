@@ -12,7 +12,7 @@ using ChannelVec = std::vector<std::shared_ptr<BoundedChannel<std::uint64_t>>>;
 
 ChannelVec make_stage_channels(std::size_t stages, std::size_t cap, TaskScope& scope) {
     if (stages > kMaxStages) {
-        throw std::invalid_argument("stages must be in [0, 128]");
+        throw std::invalid_argument("число стадий должно быть в [0, 128]");
     }
     ChannelVec channels;
     channels.reserve(stages + 1);
@@ -168,10 +168,10 @@ std::uint64_t expected_pipeline_checksum(std::uint64_t items, std::size_t stages
 ChannelCheck check_channel(std::size_t cap, std::uint64_t items,
                            std::size_t senders, std::size_t receivers) {
     if (senders > kMaxWorkers || receivers > kMaxWorkers) {
-        throw std::invalid_argument("workers must be <= 256");
+        throw std::invalid_argument("число потоков не должно превышать 256");
     }
     if (senders > 0 && items > 0 && receivers == 0) {
-        throw std::invalid_argument("need at least 1 receiver");
+        throw std::invalid_argument("нужен хотя бы один получатель");
     }
 
     BoundedChannel<std::uint64_t> ch(cap);
@@ -324,7 +324,7 @@ CancelResult run_cancel(std::size_t stages, std::size_t hold_ms) {
 
 ScopeCheck check_scope(std::size_t children, bool fail) {
     if (children > kMaxWorkers) {
-        throw std::invalid_argument("children must be <= 256");
+        throw std::invalid_argument("число дочерних задач не должно превышать 256");
     }
     TaskScope scope;
     for (std::size_t i = 0; i < children; ++i) {

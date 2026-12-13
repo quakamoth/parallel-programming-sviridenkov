@@ -32,7 +32,7 @@ std::pair<std::uint64_t, std::size_t> execute_batch(std::uint64_t tasks,
                                                     std::size_t threads,
                                                     bool track_peak) {
     if (threads == 0 || threads > kMaxThreads) {
-        throw std::invalid_argument("threads must be in [1, 256]");
+        throw std::invalid_argument("число потоков должно быть в [1, 256]");
     }
     if (tasks == 0) {
         return {0, 0};
@@ -62,7 +62,7 @@ std::pair<std::uint64_t, std::size_t> execute_batch(std::uint64_t tasks,
 
 CoroutineExecutor::CoroutineExecutor(std::size_t threads) {
     if (threads == 0) {
-        throw std::invalid_argument("executor needs at least 1 thread");
+        throw std::invalid_argument("исполнителю нужен хотя бы один поток");
     }
     workers_.reserve(threads);
     for (std::size_t i = 0; i < threads; ++i) {
@@ -176,7 +176,7 @@ Task<std::uint64_t> build_error_chain(std::size_t depth, std::string message) {
 
 FutureCheck check_future_promise(std::size_t waiters) {
     if (waiters > 4096) {
-        throw std::invalid_argument("waiters must not exceed 4096");
+        throw std::invalid_argument("число ожидающих не должно превышать 4096");
     }
     constexpr std::uint64_t kExpected = 0x123456789ABCDEF0ULL;
 

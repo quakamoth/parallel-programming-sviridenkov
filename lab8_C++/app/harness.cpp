@@ -23,7 +23,7 @@ std::size_t to_size(std::string_view text) {
     const auto result = std::from_chars(first, last, value);
     if (result.ec != std::errc{} || result.ptr != last ||
         value > std::numeric_limits<std::size_t>::max()) {
-        throw std::invalid_argument("expected a non-negative integer: " +
+        throw std::invalid_argument("ожидалось неотрицательное целое: " +
                                     std::string(text));
     }
     return static_cast<std::size_t>(value);
@@ -32,7 +32,7 @@ std::size_t to_size(std::string_view text) {
 std::size_t to_threads(std::string_view text) {
     const std::size_t value = to_size(text);
     if (value == 0) {
-        throw std::invalid_argument("threads must be positive");
+        throw std::invalid_argument("число потоков должно быть больше нуля");
     }
     return value;
 }
@@ -42,7 +42,7 @@ void require_arity(std::span<const std::string_view> args,
                    std::size_t maximum,
                    std::string_view usage) {
     if (args.size() < minimum || args.size() > maximum) {
-        throw std::invalid_argument("usage: " + std::string(usage));
+        throw std::invalid_argument("использование: " + std::string(usage));
     }
 }
 
@@ -53,12 +53,12 @@ pp::ScanMode parse_scan_mode(std::string_view text) {
     if (text == "exclusive") {
         return pp::ScanMode::Exclusive;
     }
-    throw std::invalid_argument("scan mode must be inclusive or exclusive");
+    throw std::invalid_argument("режим scan: ожидалось inclusive или exclusive");
 }
 
 int run(std::span<const std::string_view> args) {
     if (args.empty()) {
-        throw std::invalid_argument("command is required; use info");
+        throw std::invalid_argument("не указана команда (попробуйте info)");
     }
     const std::string_view command = args[0];
 
@@ -91,7 +91,7 @@ int run(std::span<const std::string_view> args) {
         const std::size_t threads = to_threads(args[2]);
         const bool kahan = args.size() == 4 && args[3] == "kahan";
         if (args.size() == 4 && !kahan && args[3] != "naive") {
-            throw std::invalid_argument("mode must be naive or kahan");
+            throw std::invalid_argument("режим: ожидалось naive или kahan");
         }
 
         const auto data = pp::make_float_data(n);
@@ -161,20 +161,19 @@ int run(std::span<const std::string_view> args) {
         return 0;
     }
 
-    throw std::invalid_argument("unknown command: " +
+    throw std::invalid_argument("неизвестная команда: " +
                                 std::string(command));
 }
 
 }
 
 int main(int argc, char** argv) {
-    std::ios::sync_with_stdio(false);
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     try {
         return run(args);
     } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
+        std::cerr << "ошибка: " << error.what() << '\n';
         return 2;
     }
 }

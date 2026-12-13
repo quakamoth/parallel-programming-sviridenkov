@@ -40,7 +40,9 @@ pub struct NodePool {
     freed: AtomicU64,
 }
 
+// SAFETY: список свободных узлов защищён `Mutex`, счётчики атомарны.
 unsafe impl Send for NodePool {}
+// SAFETY: все мутации списка свободных узлов синхронизированы через `self.free`.
 unsafe impl Sync for NodePool {}
 
 impl NodePool {
@@ -68,6 +70,8 @@ impl NodePool {
 
         match recycled {
             Some(node) => {
+                // SAFETY: узел взят из `free` и гарантированно не используется другими потоками
+                // (или переиспользуется в демонстрационном naive-режиме).
                 unsafe {
                     (*node).value = value;
                     (*node).next.store(ptr::null_mut(), Ordering::Relaxed);
@@ -82,6 +86,8 @@ impl NodePool {
         }
     }
 
+    /// # Safety
+    /// `node` должен быть выделен этим пулом, извлечён из стека и недоступен другим потокам.
     pub unsafe fn release(&self, node: *mut Node) {
         if node.is_null() {
             return;
@@ -155,7 +161,9 @@ pub struct Registry {
     pool: SharedPool,
 }
 
+// SAFETY: каждый слот захватывается эксклюзивно через CAS на `used`, а `hazard` атомарен.
 unsafe impl Send for Registry {}
+// SAFETY: к `Slot::deferred` обращается только владелец слота (или `&mut self` при `Drop`).
 unsafe impl Sync for Registry {}
 
 impl Registry {
@@ -201,8 +209,11 @@ impl Registry {
             .collect()
     }
 
+    /// # Safety
+    /// Вызывающий поток должен владеть `Guard` со слотом `slot`, а `node` уже снят со стека.
     pub unsafe fn retire(&self, slot: usize, node: *mut Node) {
         debug_assert!(slot < MAX_THREADS);
+        // SAFETY: вызывающий владеет `Guard` для `slot`, поэтому доступ к `deferred` эксклюзивен.
         let deferred = unsafe { &mut *self.slots[slot].deferred.get() };
         deferred.push(node);
         self.pending.fetch_add(1, Ordering::Relaxed);
@@ -217,6 +228,7 @@ impl Registry {
             if protected.contains(&candidate) {
                 deferred.push(candidate);
             } else {
+                // SAFETY: `candidate` уже извлечён из стека и отсутствует среди активных hazard-указателей.
                 unsafe { self.pool.release(candidate) };
                 released += 1;
             }
@@ -235,6 +247,7 @@ impl Drop for Registry {
     fn drop(&mut self) {
         for slot in &mut self.slots {
             for node in slot.deferred.get_mut().drain(..) {
+                // SAFETY: при `Drop` реестра активных `Guard` уже нет, все отложенные узлы безопасно вернуть в пул.
                 unsafe { self.pool.release(node) };
             }
         }

@@ -137,7 +137,6 @@ int run(std::span<const std::string_view> args) {
 }
 
 int main(int argc, char** argv) {
-    std::ios::sync_with_stdio(false);
     std::cout << std::setprecision(17);
     const std::vector<std::string_view> args(argv + 1, argv + argc);
     try {

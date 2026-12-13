@@ -80,7 +80,7 @@ void sample_sort(std::vector<std::uint64_t>& data, std::size_t threads) {
     });
 
     if (count > std::numeric_limits<std::size_t>::max() / count) {
-        throw std::length_error("too many threads for PSRS sampling");
+        throw std::length_error("слишком много потоков для выборки PSRS");
     }
 
     std::vector<std::uint64_t> samples;
@@ -164,7 +164,7 @@ std::vector<std::uint64_t> generate_dataset(std::size_t n, Dataset dataset, std:
 
 void sort_in_place(std::vector<std::uint64_t>& data, Algorithm algorithm, std::size_t threads) {
     if (threads == 0) {
-        throw std::invalid_argument("threads must be positive");
+        throw std::invalid_argument("число потоков должно быть больше нуля");
     }
     if (algorithm == Algorithm::Sequential || threads == 1) {
         std::ranges::sort(data);
@@ -206,14 +206,14 @@ SortReport sort_and_check(std::vector<std::uint64_t>& data, Algorithm algorithm,
 BenchmarkResult benchmark(std::size_t n, std::size_t threads, Algorithm algorithm,
                           std::uint64_t seed, std::size_t repeats) {
     if (threads == 0 || repeats == 0) {
-        throw std::invalid_argument("threads and repeats must be positive");
+        throw std::invalid_argument("число потоков и повторов должно быть больше нуля");
     }
     const auto orig = generate_dataset(n, Dataset::Random, seed);
     const Checksums exp = checksums(orig);
 
     auto warm = orig;
     if (const auto w = sort_and_check(warm, algorithm, threads); !w.sorted || !w.checksum_ok) {
-        throw std::logic_error("benchmark warmup failed");
+        throw std::logic_error("прогрев бенчмарка завершился с ошибкой");
     }
 
     std::vector<double> times;
@@ -224,7 +224,7 @@ BenchmarkResult benchmark(std::size_t n, std::size_t threads, Algorithm algorith
         sort_in_place(data, algorithm, threads);
         times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         if (!is_sorted(data) || checksums(data) != exp) {
-            throw std::logic_error("benchmark verification failed");
+            throw std::logic_error("проверка результата бенчмарка не прошла");
         }
     }
 

@@ -48,6 +48,8 @@ struct Cursor {
 #[derive(Clone, Copy)]
 struct OutputPtr(*mut u64);
 
+// SAFETY: `OutputPtr` передаётся воркерам внутри `thread::scope`, которые пишут
+// строго в непересекающиеся диапазоны `[begin, end)` в пределах `output: &mut [u64]`.
 unsafe impl Send for OutputPtr {}
 
 impl OutputPtr {
@@ -55,8 +57,11 @@ impl OutputPtr {
         Self(pointer)
     }
 
+    /// # Safety
+    /// `index` должен лежать в пределах буфера и не пересекаться с записями других потоков.
     unsafe fn write(&self, index: usize, value: u64) {
         debug_assert!(index < (isize::MAX as usize) / size_of::<u64>());
+        // SAFETY: контракт метода гарантирует валидный непересекающийся слот `index`.
         unsafe {
             self.0.add(index).write(value);
         }
@@ -137,6 +142,8 @@ fn process_range<const SKEW: bool>(
     let mut checksum = 0u64;
     for i in begin..end {
         let value = mix(i as u64 + 1, rounds_for::<SKEW>(i, n));
+        // SAFETY: планировщик (static/dynamic/guided) раздаёт потокам непересекающиеся
+        // полуинтервалы `[begin, end)` в пределах `0..n`.
         unsafe {
             output.write(i, value);
         }

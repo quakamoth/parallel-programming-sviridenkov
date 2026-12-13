@@ -356,10 +356,10 @@ func ExpectedPipelineChecksum(items uint64, stages int) uint64 {
 
 func makeStageChannels(stages, cap int, scope *TaskScope) ([]*BoundedChannel[uint64], error) {
 	if stages < 0 || stages > MaxStages {
-		return nil, fmt.Errorf("stages must be in [0, %d]", MaxStages)
+		return nil, fmt.Errorf("число стадий должно быть в [0, %d]", MaxStages)
 	}
 	if cap < 0 {
-		return nil, errors.New("cap must be >= 0")
+		return nil, errors.New("ёмкость канала должна быть >= 0")
 	}
 	channels := make([]*BoundedChannel[uint64], stages+1)
 	for i := range channels {
@@ -419,13 +419,13 @@ func runPipelineRaw(items uint64, stages, cap int) (uint64, uint64, error) {
 
 func CheckChannel(cap int, items uint64, senders, receivers int) (ChannelCheck, error) {
 	if cap < 0 {
-		return ChannelCheck{}, errors.New("cap must be >= 0")
+		return ChannelCheck{}, errors.New("ёмкость канала должна быть >= 0")
 	}
 	if senders < 0 || senders > MaxWorkers || receivers < 0 || receivers > MaxWorkers {
-		return ChannelCheck{}, fmt.Errorf("workers must be in [0, %d]", MaxWorkers)
+		return ChannelCheck{}, fmt.Errorf("число потоков должно быть в [0, %d]", MaxWorkers)
 	}
 	if senders > 0 && items > 0 && receivers == 0 {
-		return ChannelCheck{}, errors.New("need at least 1 receiver")
+		return ChannelCheck{}, errors.New("нужен хотя бы один получатель")
 	}
 
 	ch := NewBoundedChannel[uint64](cap)
@@ -529,7 +529,7 @@ func RunPipeline(items uint64, stages, cap int) (PipelineResult, error) {
 
 func RunCancel(stages, holdMs int) (CancelResult, error) {
 	if holdMs < 0 {
-		return CancelResult{}, errors.New("hold_ms must be >= 0")
+		return CancelResult{}, errors.New("hold_ms должно быть >= 0")
 	}
 	scope := NewTaskScope()
 	defer scope.Close()
@@ -601,7 +601,7 @@ func RunCancel(stages, holdMs int) (CancelResult, error) {
 
 func CheckScope(children int, fail bool) (ScopeCheck, error) {
 	if children < 0 || children > MaxWorkers {
-		return ScopeCheck{}, fmt.Errorf("children must be in [0, %d]", MaxWorkers)
+		return ScopeCheck{}, fmt.Errorf("число дочерних задач должно быть в [0, %d]", MaxWorkers)
 	}
 	scope := NewTaskScope()
 	defer scope.Close()

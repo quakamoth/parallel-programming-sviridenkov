@@ -3,6 +3,8 @@
 namespace pp::lab03 {
 
 void CondVar::wait(MutexGuard& guard) {
+    // Регистрируем ожидающего до освобождения мьютекса, иначе notify_one/notify_all
+    // между unlock() и wait() мог бы потеряться.
     std::shared_ptr<Waiter> waiter;
     uint64_t observed_generation = 0;
     {
@@ -113,6 +115,7 @@ Barrier::Barrier(uint32_t parties) : parties_(parties == 0 ? 1u : parties) {}
 
 bool Barrier::arrive_and_wait() {
     MutexGuard phase_guard(phase_mutex_);
+    // Generation отличает следующую фазу барьера от текущей и защищает от ложного пробуждения.
     const uint32_t generation = generation_.load(std::memory_order_acquire);
     const uint32_t arrived = arrived_.fetch_add(1, std::memory_order_acq_rel) + 1;
 

@@ -38,6 +38,8 @@ pub fn run_stack(threads: usize, ops: u64, naive: bool) -> StackResult {
                     push_sum.fetch_add(value, Ordering::Relaxed);
 
                     let taken = if naive {
+                        // SAFETY: naive-режим намеренно тестирует стек без hazard pointers,
+                        // узлы удерживаются в `NodePool` и не освобождаются ОС во время прогона.
                         unsafe { stack.pop_naive() }
                     } else {
                         stack.pop()
@@ -52,6 +54,7 @@ pub fn run_stack(threads: usize, ops: u64, naive: bool) -> StackResult {
     });
 
     let remaining_sum = if naive {
+        // SAFETY: все рабочие потоки уже завершены `thread::scope`.
         unsafe { stack.drain_sum_naive() }
     } else {
         stack.drain_sum()
@@ -85,6 +88,7 @@ pub fn run_aba(mode: &str) -> AbaResult {
         if guarded {
             stack.pop()
         } else {
+            // SAFETY: контролируемый ABA-сценарий; узлы принадлежат `pool` и живы до конца функции.
             unsafe { stack.pop_naive() }
         }
     };
@@ -101,6 +105,7 @@ pub fn run_aba(mode: &str) -> AbaResult {
             if guarded {
                 stack.pop_guarded_with_hook(hook)
             } else {
+                // SAFETY: контролируемый ABA-сценарий в naive-режиме; память узлов удерживается `pool`.
                 unsafe { stack.pop_with_hook(hook) }
             }
         });
@@ -119,6 +124,7 @@ pub fn run_aba(mode: &str) -> AbaResult {
         let remaining_sum = if guarded {
             stack.drain_sum()
         } else {
+            // SAFETY: поток-жертва уже завершён через `join`, конкурентного доступа нет.
             unsafe { stack.drain_sum_naive() }
         };
 

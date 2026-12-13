@@ -27,6 +27,7 @@ impl TreiberStack {
 
         let mut head = self.head.load(Ordering::Acquire);
         loop {
+            // SAFETY: `node` только что выделен пулом и ещё не опубликован в стеке.
             unsafe { (*node).next.store(head, Ordering::Relaxed) };
 
             match self
@@ -60,6 +61,7 @@ impl TreiberStack {
                 continue;
             }
 
+            // SAFETY: `head` защищён hazard-указателем `guard` и перепроверен `SeqCst`-чтением `self.head`.
             let next = unsafe { (*head).next.load(Ordering::Acquire) };
             hook(head, next);
 
@@ -68,18 +70,26 @@ impl TreiberStack {
                 .compare_exchange(head, next, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
+                // SAFETY: узел ещё защищён `guard` и уже отцеплен от стека этим потоком.
                 let value = unsafe { (*head).value };
                 guard.clear();
+                // SAFETY: `head` отцеплен от стека, а `guard` принадлежит текущему потоку.
                 unsafe { self.registry.retire(guard.slot(), head) };
                 return Some(value);
             }
         }
     }
 
+    /// # Safety
+    /// Демонстрационный naive-метод без hazard pointers; безопасен только при отсутствии
+    /// конкурентного переиспользования памяти (либо в контролируемом ABA-сценарии).
     pub unsafe fn pop_naive(&self) -> Option<u64> {
+        // SAFETY: делегируем контракт вызывающего в `pop_with_hook`.
         unsafe { self.pop_with_hook(|_, _| {}) }
     }
 
+    /// # Safety
+    /// См. `pop_naive`: узел возвращается в пул сразу после CAS без защиты от ABA.
     pub unsafe fn pop_with_hook<F>(&self, mut hook: F) -> Option<u64>
     where
         F: FnMut(*mut Node, *mut Node),
@@ -90,6 +100,8 @@ impl TreiberStack {
                 return None;
             }
 
+            // SAFETY: все узлы живут в `NodePool` до разрушения стека (повторное использование
+            // намеренно демонстрирует ABA в naive-режиме).
             let next = unsafe { (*head).next.load(Ordering::Acquire) };
             hook(head, next);
 
@@ -98,7 +110,9 @@ impl TreiberStack {
                 .compare_exchange(head, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                // SAFETY: узел выделен пулом и не освобождается ОС до `Drop` пула.
                 let value = unsafe { (*head).value };
+                // SAFETY: `head` снят с вершины стека и возвращается в список свободных узлов пула.
                 unsafe { self.pool.release(head) };
                 return Some(value);
             }
@@ -139,7 +153,9 @@ impl Drop for TreiberStack {
             if current.is_null() {
                 break;
             }
+            // SAFETY: в `Drop` у нас эксклюзивный `&mut self`, конкурентного доступа к узлам нет.
             let next = unsafe { *(*current).next.get_mut() };
+            // SAFETY: `current` больше не достижим из стека и возвращается в `NodePool`.
             unsafe { self.pool.release(current) };
             current = next;
         }

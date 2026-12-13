@@ -64,7 +64,9 @@ struct Shared {
     completed: AtomicU64,
 }
 
+// SAFETY: `state` защищён `self.mutex`, остальные поля потокобезопасны (атомики/Arc).
 unsafe impl Sync for Shared {}
+// SAFETY: все задачи в очереди имеют ограничение `Send + 'static`, поэтому `Shared` безопасно переносить.
 unsafe impl Send for Shared {}
 
 impl Shared {
@@ -72,23 +74,21 @@ impl Shared {
         MutexGuard::new(&self.mutex)
     }
 
-    unsafe fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+    fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         let _guard = self.lock();
-        // SAFETY: self.lock() держит наш Mutex на всё время обращения к State.
+        // SAFETY: `self.lock()` держит наш Mutex на всё время обращения к `State`.
         f(unsafe { &mut *self.state.get() })
     }
 
     fn submit_task(self: &Arc<Self>, task: Task) -> bool {
-        let (accepted, should_wake) = unsafe {
-            self.with_state(|state| {
-                if state.stopping {
-                    return (false, false);
-                }
-                let wake = state.waiting_workers > 0;
-                state.queue.push_back(task);
-                (true, wake)
-            })
-        };
+        let (accepted, should_wake) = self.with_state(|state| {
+            if state.stopping {
+                return (false, false);
+            }
+            let wake = state.waiting_workers > 0;
+            state.queue.push_back(task);
+            (true, wake)
+        });
         if !accepted {
             return false;
         }
@@ -214,19 +214,17 @@ impl ThreadPool {
     }
 
     fn stop(&mut self, drain: bool) {
-        let dropped = unsafe {
-            self.shared.with_state(|state| {
-                if state.stopping {
-                    return VecDeque::new();
-                }
-                state.stopping = true;
-                if drain {
-                    return VecDeque::new();
-                }
-                self.shared.stop.request_stop();
-                std::mem::take(&mut state.queue)
-            })
-        };
+        let dropped = self.shared.with_state(|state| {
+            if state.stopping {
+                return VecDeque::new();
+            }
+            state.stopping = true;
+            if drain {
+                return VecDeque::new();
+            }
+            self.shared.stop.request_stop();
+            std::mem::take(&mut state.queue)
+        });
         drop(dropped);
 
         self.shared.waiters.wake_all();
@@ -248,6 +246,7 @@ fn worker_loop(shared: Arc<Shared>) {
         let task = {
             let mut guard = shared.lock();
             loop {
+                // SAFETY: `guard` держит `shared.mutex`, ссылка не живёт дольше вызова `guard.unlock()`.
                 let state = unsafe { &mut *shared.state.get() };
                 if let Some(task) = state.queue.pop_front() {
                     break Some(task);
@@ -262,6 +261,7 @@ fn worker_loop(shared: Arc<Shared>) {
                 thread::park();
                 shared.waiters.remove(slot, id);
                 guard.relock();
+                // SAFETY: после `guard.relock()` мы снова эксклюзивно владеем `shared.mutex`.
                 let state = unsafe { &mut *shared.state.get() };
                 state.waiting_workers -= 1;
             }

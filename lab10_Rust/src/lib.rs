@@ -100,7 +100,9 @@ pub struct SpinLock<T> {
     data: UnsafeCell<T>,
 }
 
+// SAFETY: `SpinLock<T>` сериализует любой доступ к `data` через атомарный флаг `locked`.
 unsafe impl<T: Send> Sync for SpinLock<T> {}
+// SAFETY: владение `SpinLock<T>` можно передавать между потоками при `T: Send`.
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
@@ -133,6 +135,7 @@ impl<T> SpinLock<T> {
             }
         }
         let _guard = Unlock(&self.locked.0);
+        // SAFETY: `self.locked` захвачен текущим потоком и освободится в `Unlock::drop`.
         f(unsafe { &mut *self.data.get() })
     }
 }
@@ -210,10 +213,10 @@ struct FibScheduler {
 impl FibScheduler {
     fn new(n: u32, threads: usize, mode: SchedulerMode) -> Result<Self, String> {
         if threads == 0 || threads > MAX_THREADS {
-            return Err(format!("threads must be in [1, {MAX_THREADS}]"));
+            return Err(format!("число потоков должно быть в [1, {MAX_THREADS}]"));
         }
         if n > 93 {
-            return Err("fib(n) overflows u64 for n > 93".into());
+            return Err("fib(n) переполняет u64 при n > 93".into());
         }
         let queues = if mode == SchedulerMode::WorkStealing {
             (0..threads).map(|_| WorkStealingDeque::new(16)).collect()
@@ -243,6 +246,7 @@ impl FibScheduler {
         // Резервируем до публикации потомков.
         self.pending.fetch_add(1, Ordering::AcqRel);
         match self.mode {
+            // SAFETY: каждый поток `w` работает со своим деком `queues[w]` как единственный владелец.
             SchedulerMode::WorkStealing => unsafe {
                 self.queues[w].push_pair(u64::from(n - 1), u64::from(n - 2));
             },
@@ -254,6 +258,7 @@ impl FibScheduler {
         if self.mode == SchedulerMode::Shared {
             return self.shared.pop();
         }
+        // SAFETY: `queues[w]` принадлежит исключительно воркеру `w`.
         if let Some(v) = unsafe { self.queues[w].pop() } {
             return Some(v as u32);
         }
@@ -290,6 +295,7 @@ impl FibScheduler {
 
     fn worker_loop(&self, idx: usize) {
         let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (idx as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        // Барьер холодного старта: даёт всем воркерам успеть подключиться на коротких деревьях.
         if self.startup {
             while self.pending.load(Ordering::Acquire) != 0 {
                 if let Some(t) = self.next_task(idx, &mut rng) {
@@ -320,6 +326,7 @@ impl FibScheduler {
     fn run(&self) -> FibResult {
         self.pending.fetch_add(1, Ordering::AcqRel);
         match self.mode {
+            // SAFETY: рабочие потоки ещё не запущены, главный поток единственный владелец `queues[0]`.
             SchedulerMode::WorkStealing => unsafe { self.queues[0].push(u64::from(self.n)) },
             SchedulerMode::Shared => self.shared.push(self.n),
         }
@@ -374,11 +381,12 @@ impl FibScheduler {
 
 pub fn check_deque(operations: usize) -> Result<DequeCheck, String> {
     if operations > MAX_ITEMS {
-        return Err(format!("operations must be <= {MAX_ITEMS}"));
+        return Err(format!("число операций должно быть <= {MAX_ITEMS}"));
     }
     let q = WorkStealingDeque::new(16);
     let init_cap = q.capacity();
     let mut lifo = true;
+    // SAFETY: однопоточный тест — единственный владелец дека `q`.
     unsafe {
         for v in 1..=operations {
             q.push(v as u64);
@@ -400,7 +408,7 @@ pub fn check_deque(operations: usize) -> Result<DequeCheck, String> {
 
 pub fn check_steal(thieves: usize, items: usize) -> Result<StealCheck, String> {
     if thieves > MAX_THIEVES || items > MAX_ITEMS {
-        return Err("thieves/items out of bounds".into());
+        return Err("число воров или элементов вне допустимого диапазона".into());
     }
     let q = WorkStealingDeque::new(16);
     let seen: Vec<_> = (0..items).map(|_| AtomicU8::new(0)).collect();
@@ -433,8 +441,10 @@ pub fn check_steal(thieves: usize, items: usize) -> Result<StealCheck, String> {
                         break;
                     }
                     let res = q.steal();
-                    if res.status == StealStatus::Success {
-                        execute(res.value.unwrap() as usize);
+                    if res.status == StealStatus::Success
+                        && let Some(val) = res.value
+                    {
+                        execute(val as usize);
                     } else {
                         thread::yield_now();
                     }
@@ -444,6 +454,7 @@ pub fn check_steal(thieves: usize, items: usize) -> Result<StealCheck, String> {
         while ready.load(Ordering::Acquire) < thieves {
             thread::yield_now();
         }
+        // SAFETY: поток-владелец единственный вызывает `push`/`pop` на `q`; воры вызывают только `steal`.
         unsafe {
             for id in 1..=items {
                 q.push(id as u64);
@@ -506,7 +517,7 @@ fn to_bench(sec: f64, r: &FibResult) -> FibBench {
 
 pub fn bench_fib(n: u32, threads: usize, mode: SchedulerMode) -> Result<FibBench, String> {
     if !run_fib(n, threads, mode)?.correct {
-        return Err("bench warmup failed".into());
+        return Err("прогрев бенчмарка не прошёл".into());
     }
     let mut samples = Vec::with_capacity(5);
     for _ in 0..5 {
@@ -514,7 +525,7 @@ pub fn bench_fib(n: u32, threads: usize, mode: SchedulerMode) -> Result<FibBench
         let r = run_fib(n, threads, mode)?;
         let sec = t0.elapsed().as_secs_f64();
         if !r.correct {
-            return Err("bench run failed".into());
+            return Err("прогон бенчмарка завершился с ошибкой".into());
         }
         samples.push((sec, r));
     }
@@ -525,12 +536,12 @@ pub fn bench_fib(n: u32, threads: usize, mode: SchedulerMode) -> Result<FibBench
 
 pub fn benchmark_pair(n: u32, threads: usize, rounds: usize) -> Result<BenchPair, String> {
     if rounds == 0 {
-        return Err("rounds must be positive".into());
+        return Err("число раундов должно быть больше нуля".into());
     }
     if !run_fib(n, threads, SchedulerMode::WorkStealing)?.correct
         || !run_fib(n, threads, SchedulerMode::Shared)?.correct
     {
-        return Err("pair warmup failed".into());
+        return Err("прогрев парного бенчмарка не прошёл".into());
     }
 
     let (mut ws_s, mut sh_s) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
@@ -547,7 +558,7 @@ pub fn benchmark_pair(n: u32, threads: usize, rounds: usize) -> Result<BenchPair
             let r = run_fib(n, threads, m)?;
             secs[i] = t0.elapsed().as_secs_f64();
             if !r.correct {
-                return Err("pair run failed".into());
+                return Err("прогон парного бенчмарка завершился с ошибкой".into());
             }
             match m {
                 SchedulerMode::WorkStealing => ws_s.push((secs[i], r)),

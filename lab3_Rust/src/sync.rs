@@ -18,7 +18,16 @@ struct SignalQueue {
     waiters: UnsafeCell<Vec<Arc<Waiter>>>,
 }
 
+// SAFETY: доступ к `waiters` всегда защищён спинлоком `guard`.
 unsafe impl Sync for SignalQueue {}
+
+struct SpinGuard<'a>(&'a SpinLock);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
 
 impl SignalQueue {
     const fn new() -> Self {
@@ -30,9 +39,9 @@ impl SignalQueue {
 
     fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Arc<Waiter>>) -> R) -> R {
         self.guard.lock();
-        let res = f(unsafe { &mut *self.waiters.get() });
-        self.guard.unlock();
-        res
+        let _guard = SpinGuard(&self.guard);
+        // SAFETY: `self.guard` удерживается на всё время работы замыкания `f`.
+        f(unsafe { &mut *self.waiters.get() })
     }
 
     fn push_current(&self) -> Arc<Waiter> {

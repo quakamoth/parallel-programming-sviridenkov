@@ -22,7 +22,7 @@ impl CancelToken {
 struct Shared {
     token: CancelToken,
     first_error: Mutex<Option<String>>,
-    hooks: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
+    hooks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     spawned: AtomicUsize,
     completed: AtomicUsize,
 }
@@ -30,8 +30,11 @@ struct Shared {
 impl Shared {
     fn cancel_all(&self) {
         self.token.cancel();
-        let guard = self.hooks.lock().unwrap();
-        for hook in guard.iter() {
+        let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        for hook in hooks {
             hook();
         }
     }
@@ -75,10 +78,11 @@ impl TaskScope {
     }
 
     pub fn on_cancel<F: Fn() + Send + Sync + 'static>(&self, hook: F) {
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
         {
-            let mut guard = self.shared.hooks.lock().unwrap();
+            let mut guard = self.shared.hooks.lock().unwrap_or_else(|e| e.into_inner());
             if !self.shared.token.is_cancelled() {
-                guard.push(Box::new(hook));
+                guard.push(hook);
                 return;
             }
         }
@@ -104,7 +108,7 @@ impl TaskScope {
                 Err(_) => Some("child task panicked".into()),
             };
             if let Some(msg) = err {
-                let mut guard = shared.first_error.lock().unwrap();
+                let mut guard = shared.first_error.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_none() {
                     *guard = Some(msg);
                 }
@@ -119,7 +123,7 @@ impl TaskScope {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
-        match self.shared.first_error.lock().unwrap().take() {
+        match self.shared.first_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             Some(msg) => Err(msg),
             None => Ok(()),
         }

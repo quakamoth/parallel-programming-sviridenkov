@@ -123,9 +123,9 @@ func (d *WorkStealingDeque) Pop() (uint64, bool) {
 		return 0, false
 	}
 	b := oldB - 1
+	// В модели памяти Go все операции sync/atomic уже seq_cst: Store(bottom)
+	// и последующий Load(top) не требуют дополнительного RMW-барьера.
 	d.bottom.Store(b)
-	// Полный барьер (RMW) между записью bottom и чтением top.
-	d.bottom.Add(0)
 	t := d.top.Load()
 	if t > b {
 		d.bottom.Store(b + 1)
@@ -154,7 +154,6 @@ func (d *WorkStealingDeque) Steal() StealResult {
 
 	cur := d.active.Load()
 	t := d.top.Load()
-	d.top.Add(0)
 	b := d.bottom.Load()
 	if t >= b {
 		d.emptySteals.Add(1)

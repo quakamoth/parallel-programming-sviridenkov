@@ -21,7 +21,11 @@ inline uint32_t xorshift32(uint32_t& state) {
 }
 
 inline uint32_t jitter(uint32_t backoff) {
-    thread_local uint32_t seed = 0x9E3779B9u;
+    // Разносим начальный seed между потоками, чтобы при одновременном старте
+    // они не крутили одну и ту же последовательность задержек.
+    static std::atomic<uint32_t> next_seed{0x9E3779B9u};
+    thread_local uint32_t seed =
+        next_seed.fetch_add(0x6D2B79F5u, std::memory_order_relaxed) | 1u;
     return xorshift32(seed) % backoff;
 }
 

@@ -104,7 +104,7 @@ fn bump_peak(peak: &AtomicUsize, current: usize) {
 
 fn execute_batch(tasks: u64, threads: usize, track_peak: bool) -> Result<(u64, usize), String> {
     if threads == 0 || threads > MAX_THREADS {
-        return Err(format!("threads must be in [1, {MAX_THREADS}]"));
+        return Err(format!("число потоков должно быть в [1, {MAX_THREADS}]"));
     }
     if tasks == 0 {
         return Ok((0, 0));
@@ -140,7 +140,7 @@ fn execute_batch(tasks: u64, threads: usize, track_peak: bool) -> Result<(u64, u
 
 pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
     if waiters > 4096 {
-        return Err("waiters must not exceed 4096".into());
+        return Err("число ожидающих не должно превышать 4096".into());
     }
     const EXPECTED: u64 = 0x1234_5678_9ABC_DEF0;
 
@@ -152,7 +152,7 @@ pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
         let g = Arc::clone(&gate);
         handles.push(thread::spawn(move || {
             {
-                let mut count = g.0.lock().unwrap();
+                let mut count = g.0.lock().unwrap_or_else(|e| e.into_inner());
                 *count += 1;
                 if *count == waiters {
                     g.1.notify_one();
@@ -163,9 +163,9 @@ pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
     }
 
     if waiters > 0 {
-        let mut count = gate.0.lock().unwrap();
+        let mut count = gate.0.lock().unwrap_or_else(|e| e.into_inner());
         while *count < waiters {
-            count = gate.1.wait(count).unwrap();
+            count = gate.1.wait(count).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -175,7 +175,7 @@ pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
     let mut got = 0usize;
     let mut all_ok = true;
     for h in handles {
-        if h.join().unwrap() == Ok(EXPECTED) {
+        if h.join().map_err(|_| "поток ожидания завершился паникой".to_string())? == Ok(EXPECTED) {
             got += 1;
         } else {
             all_ok = false;
@@ -188,7 +188,9 @@ pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
         let _ = ep.set_error("promise error");
     });
     let error_ok = ef.get() == Err(FutureError::Failed("promise error".into()));
-    err_thread.join().unwrap();
+    err_thread
+        .join()
+        .map_err(|_| "поток с ошибкой завершился паникой".to_string())?;
 
     Ok(FutureCheck {
         waiters: got,

@@ -45,7 +45,7 @@ pub struct BenchmarkResult {
 
 fn require_positive_threads(threads: usize) -> Result<(), String> {
     if threads == 0 {
-        Err("threads must be positive".into())
+        Err("число потоков должно быть больше нуля".into())
     } else {
         Ok(())
     }
@@ -225,7 +225,7 @@ pub fn scan_parallel(
 ) -> Result<(), String> {
     require_positive_threads(threads)?;
     if input.len() != output.len() {
-        return Err("input and output sizes must match".into());
+        return Err("размеры входного и выходного массивов должны совпадать".into());
     }
     let workers = worker_count(input.len(), threads)?;
     if workers == 0 {

@@ -160,7 +160,7 @@ func sampleSort(data []uint64, threads int) error {
 	}
 	count := min(threads, len(data))
 	if count > int(^uint(0)>>1)/count {
-		return fmt.Errorf("too many threads for PSRS")
+		return fmt.Errorf("слишком много потоков для PSRS")
 	}
 
 	base, rem := len(data)/count, len(data)%count
@@ -253,7 +253,7 @@ func GenerateDataset(n int, dataset Dataset, seed uint64) []uint64 {
 
 func SortInPlace(data []uint64, algorithm Algorithm, threads int) error {
 	if threads <= 0 {
-		return fmt.Errorf("threads must be positive")
+		return fmt.Errorf("число потоков должно быть больше нуля")
 	}
 	switch algorithm {
 	case AlgorithmMerge:
@@ -267,7 +267,7 @@ func SortInPlace(data []uint64, algorithm Algorithm, threads int) error {
 	case AlgorithmSequential:
 		slices.Sort(data)
 	default:
-		return fmt.Errorf("unknown algorithm: %s", algorithm)
+		return fmt.Errorf("неизвестный алгоритм: %s", algorithm)
 	}
 	return nil
 }
@@ -294,14 +294,14 @@ func SortAndCheck(data []uint64, algorithm Algorithm, threads int) (SortReport, 
 
 func Benchmark(n, threads int, algorithm Algorithm, seed uint64, repeats int) (BenchmarkResult, error) {
 	if n < 0 || threads <= 0 || repeats <= 0 {
-		return BenchmarkResult{}, fmt.Errorf("invalid benchmark parameters")
+		return BenchmarkResult{}, fmt.Errorf("некорректные параметры бенчмарка")
 	}
 	orig := GenerateDataset(n, DatasetRandom, seed)
 	exp := ComputeChecksums(orig)
 
 	warm, err := SortAndCheck(slices.Clone(orig), algorithm, threads)
 	if err != nil || !warm.Sorted || !warm.ChecksumOK {
-		return BenchmarkResult{}, fmt.Errorf("benchmark warmup failed: %v", err)
+		return BenchmarkResult{}, fmt.Errorf("прогрев бенчмарка завершился с ошибкой: %v", err)
 	}
 
 	times := make([]float64, repeats)
@@ -313,7 +313,7 @@ func Benchmark(n, threads int, algorithm Algorithm, seed uint64, repeats int) (B
 		}
 		times[i] = time.Since(t0).Seconds()
 		if !IsSorted(data) || ComputeChecksums(data) != exp {
-			return BenchmarkResult{}, fmt.Errorf("benchmark verification failed")
+			return BenchmarkResult{}, fmt.Errorf("проверка результата бенчмарка не прошла")
 		}
 	}
 	slices.Sort(times)

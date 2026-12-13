@@ -19,7 +19,9 @@ pub struct BoundedQueue<T> {
     inner: UnsafeCell<Inner<T>>,
 }
 
+// SAFETY: все обращения к `inner` сериализованы через `self.mutex`, а элементы `T: Send`.
 unsafe impl<T: Send> Sync for BoundedQueue<T> {}
+// SAFETY: владение очередью можно переносить между потоками при `T: Send`.
 unsafe impl<T: Send> Send for BoundedQueue<T> {}
 
 impl<T> BoundedQueue<T> {
@@ -53,6 +55,7 @@ impl<T> BoundedQueue<T> {
         let mut guard = MutexGuard::new(&self.mutex);
 
         loop {
+            // SAFETY: `guard` удерживает `self.mutex`; ссылка не пересекает `not_full.wait`.
             let inner = unsafe { &*self.inner.get() };
             if inner.closed {
                 return false;
@@ -63,6 +66,7 @@ impl<T> BoundedQueue<T> {
             self.not_full.wait(&mut guard);
         }
 
+        // SAFETY: `guard` удерживает `self.mutex` эксклюзивно до `drop(guard)`.
         let inner = unsafe { &mut *self.inner.get() };
         inner.buffer[inner.tail] = Some(value);
         inner.tail = (inner.tail + 1) % self.capacity;
@@ -77,6 +81,7 @@ impl<T> BoundedQueue<T> {
         let mut guard = MutexGuard::new(&self.mutex);
 
         loop {
+            // SAFETY: `guard` удерживает `self.mutex`; ссылка не пересекает `not_empty.wait`.
             let inner = unsafe { &*self.inner.get() };
             if inner.size > 0 {
                 break;
@@ -87,6 +92,7 @@ impl<T> BoundedQueue<T> {
             self.not_empty.wait(&mut guard);
         }
 
+        // SAFETY: `guard` удерживает `self.mutex` эксклюзивно до `drop(guard)`.
         let inner = unsafe { &mut *self.inner.get() };
         let value = inner.buffer[inner.head].take();
         inner.head = (inner.head + 1) % self.capacity;
@@ -100,6 +106,7 @@ impl<T> BoundedQueue<T> {
     pub fn close(&self) {
         {
             let guard = MutexGuard::new(&self.mutex);
+            // SAFETY: `guard` держит `self.mutex` эксклюзивно на время записи `closed`.
             let inner = unsafe { &mut *self.inner.get() };
             inner.closed = true;
             drop(guard);
@@ -119,6 +126,7 @@ impl<T> BoundedQueue<T> {
 
     pub fn size(&self) -> usize {
         let _guard = MutexGuard::new(&self.mutex);
+        // SAFETY: `_guard` держит `self.mutex` на время чтения `size`.
         unsafe { (&*self.inner.get()).size }
     }
 }

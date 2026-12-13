@@ -3,6 +3,17 @@ use std::hint::spin_loop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, Thread};
 
+static SEED_GEN: AtomicU32 = AtomicU32::new(0x9E37_79B9);
+
+fn xorshift32(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
 pub struct SpinLock {
     locked: AtomicBool,
 }
@@ -18,13 +29,15 @@ impl SpinLock {
         if !self.locked.swap(true, Ordering::Acquire) {
             return;
         }
+        let mut rng = SEED_GEN.fetch_add(0x6D2B_79F5, Ordering::Relaxed) | 1;
         let mut backoff = 1u32;
         loop {
             while self.locked.load(Ordering::Relaxed) {
-                for _ in 0..backoff {
+                let delay = backoff + (xorshift32(&mut rng) % backoff);
+                for _ in 0..delay {
                     spin_loop();
                 }
-                backoff = (backoff * 2).min(512);
+                backoff = (backoff * 2).min(1024);
             }
             if !self.locked.swap(true, Ordering::Acquire) {
                 return;
@@ -49,7 +62,16 @@ pub struct ParkQueue {
     waiters: UnsafeCell<Vec<Option<(u64, Thread)>>>,
 }
 
+// SAFETY: доступ к UnsafeCell<Vec<...>> всегда сериализован через spinlock `guard`.
 unsafe impl Sync for ParkQueue {}
+
+struct SpinGuard<'a>(&'a SpinLock);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
 
 impl ParkQueue {
     pub const fn new() -> Self {
@@ -62,9 +84,9 @@ impl ParkQueue {
 
     fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Option<(u64, Thread)>>) -> R) -> R {
         self.guard.lock();
-        let res = f(unsafe { &mut *self.waiters.get() });
-        self.guard.unlock();
-        res
+        let _guard = SpinGuard(&self.guard);
+        // SAFETY: `self.guard` захвачен на всё время вызова `f` и освободится в Drop.
+        f(unsafe { &mut *self.waiters.get() })
     }
 
     pub fn push_current(&self) -> (usize, u64) {

@@ -71,7 +71,7 @@ type BenchmarkResult struct {
 
 func requirePositiveThreads(threads int) error {
 	if threads <= 0 {
-		return fmt.Errorf("threads must be positive")
+		return fmt.Errorf("число потоков должно быть больше нуля")
 	}
 	return nil
 }
@@ -266,7 +266,7 @@ func ScanParallel(input, output []uint64, threads int, mode ScanMode) error {
 		return err
 	}
 	if len(input) != len(output) {
-		return fmt.Errorf("input and output sizes must match")
+		return fmt.Errorf("размеры входного и выходного массивов должны совпадать")
 	}
 	workers, err := workerCount(len(input), threads)
 	if err != nil {

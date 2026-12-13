@@ -72,6 +72,8 @@ std::optional<int> StackGuarded::pop_with_hook(const std::function<void()>& hook
     for (;;) {
         Node* head = head_.load(std::memory_order_acquire);
 
+        // Публикуем указатель в hazard-слот (SeqCst) и перепроверяем вершину стека:
+        // если head не сменился, узел не будет возвращён в пул до снятия защиты.
         hazards_.announce(slot, head);
 
         if (head_.load(std::memory_order_seq_cst) != head) {

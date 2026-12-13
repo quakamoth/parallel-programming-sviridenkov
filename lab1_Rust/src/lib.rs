@@ -240,6 +240,8 @@ pub struct SpscQueue<T> {
     head: CachePadded<AtomicU64>,
 }
 
+// SAFETY: `SpscQueue<T>` безопасно разделять между потоками только через `split()`,
+// который выдаёт ровно одного `Producer` (пишет слоты и `tail`) и одного `Consumer` (читает слоты и `head`).
 unsafe impl<T: Send> Sync for SpscQueue<T> {}
 
 /// ```compile_fail
@@ -325,6 +327,8 @@ impl<T> Producer<'_, T> {
         }
 
         let index = (current_tail as usize) & self.queue.mask;
+        // SAFETY: `Producer` единственный (не `Sync`) и проверил, что слот освобождён `Consumer`
+        // (синхронизация через Acquire на `head`), поэтому запись эксклюзивна.
         unsafe {
             (*self.queue.buffer[index].get()).write(item);
         }
@@ -349,6 +353,8 @@ impl<T> Consumer<'_, T> {
         }
 
         let index = (current_head as usize) & self.queue.mask;
+        // SAFETY: `Consumer` единственный и увидел `current_head < cached_tail` с Acquire-загрузкой `tail`,
+        // что гарантирует видимость завершённой записи в этот слот и отсутствие конкурентной записи.
         let item = unsafe { (*self.queue.buffer[index].get()).assume_init_read() };
 
         self.queue
@@ -367,6 +373,8 @@ impl<T> Drop for SpscQueue<T> {
 
         for offset in 0..remaining {
             let index = (head.wrapping_add(offset) as usize) & self.mask;
+            // SAFETY: при `Drop` у нас эксклюзивный `&mut self`, а элементы в `[head, tail)`
+            // были инициализированы `Producer` и ещё не прочитаны `Consumer`.
             unsafe {
                 (*self.buffer[index].get()).assume_init_drop();
             }
