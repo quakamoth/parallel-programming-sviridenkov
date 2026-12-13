@@ -40,6 +40,22 @@ func parseUint(text, what string) (uint64, error) {
 	return value, nil
 }
 
+func parseWorkerCountPair(rest []string, usageMsg, countName string) (int, uint64, error) {
+	if len(rest) < 2 {
+		usage()
+		return 0, 0, fmt.Errorf("%s", usageMsg)
+	}
+	threads, err := parseInt(rest[0], "worker")
+	if err != nil {
+		return 0, 0, err
+	}
+	value, err := parseUint(rest[1], countName)
+	if err != nil {
+		return 0, 0, err
+	}
+	return threads, value, nil
+}
+
 func printJSON(payload any) error {
 	return json.NewEncoder(os.Stdout).Encode(payload)
 }
@@ -61,15 +77,7 @@ func run(args []string) error {
 		})
 
 	case "sum", "stress":
-		if len(rest) < 2 {
-			usage()
-			return fmt.Errorf("использование: %s <W> <tasks>", command)
-		}
-		threads, err := parseInt(rest[0], "worker")
-		if err != nil {
-			return err
-		}
-		tasks, err := parseUint(rest[1], "tasks")
+		threads, tasks, err := parseWorkerCountPair(rest, fmt.Sprintf("использование: %s <W> <tasks>", command), "tasks")
 		if err != nil {
 			return err
 		}
@@ -83,15 +91,7 @@ func run(args []string) error {
 		})
 
 	case "futures":
-		if len(rest) < 2 {
-			usage()
-			return fmt.Errorf("использование: futures <W> <tasks>")
-		}
-		threads, err := parseInt(rest[0], "worker")
-		if err != nil {
-			return err
-		}
-		tasks, err := parseUint(rest[1], "tasks")
+		threads, tasks, err := parseWorkerCountPair(rest, "использование: futures <W> <tasks>", "tasks")
 		if err != nil {
 			return err
 		}
@@ -146,15 +146,7 @@ func run(args []string) error {
 		})
 
 	case "nested":
-		if len(rest) < 2 {
-			usage()
-			return fmt.Errorf("использование: nested <W> <depth>")
-		}
-		threads, err := parseInt(rest[0], "worker")
-		if err != nil {
-			return err
-		}
-		depth, err := parseUint(rest[1], "depth")
+		threads, depth, err := parseWorkerCountPair(rest, "использование: nested <W> <depth>", "depth")
 		if err != nil {
 			return err
 		}
@@ -169,15 +161,7 @@ func run(args []string) error {
 		})
 
 	case "bench":
-		if len(rest) < 2 {
-			usage()
-			return fmt.Errorf("использование: bench <W> <tasks>")
-		}
-		threads, err := parseInt(rest[0], "worker")
-		if err != nil {
-			return err
-		}
-		tasks, err := parseUint(rest[1], "tasks")
+		threads, tasks, err := parseWorkerCountPair(rest, "использование: bench <W> <tasks>", "tasks")
 		if err != nil {
 			return err
 		}

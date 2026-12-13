@@ -115,6 +115,57 @@ fn xorshift32(state: &mut u32) -> u32 {
     x
 }
 
+struct LitmusSide {
+    cell: CachePadded<AtomicI32>,
+    start: CachePadded<AtomicU64>,
+    done: CachePadded<AtomicU64>,
+    observed: CachePadded<AtomicI32>,
+}
+
+impl LitmusSide {
+    fn new() -> Self {
+        Self {
+            cell: CachePadded(AtomicI32::new(0)),
+            start: CachePadded(AtomicU64::new(0)),
+            done: CachePadded(AtomicU64::new(0)),
+            observed: CachePadded(AtomicI32::new(0)),
+        }
+    }
+}
+
+fn litmus_worker<M: MemOrder>(
+    own: &LitmusSide,
+    peer: &LitmusSide,
+    stop: &std::sync::atomic::AtomicBool,
+    mut rng: u32,
+) {
+    let mut round = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        while own.start.0.load(Ordering::Acquire) == round {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        round = own.start.0.load(Ordering::Acquire);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let mut delay = 0u32;
+        while (xorshift32(&mut rng) & 7) != 0 && delay < 64 {
+            delay += 1;
+        }
+        for _ in 0..delay {
+            std::hint::spin_loop();
+        }
+
+        own.cell.0.store(1, M::STORE);
+        own.observed.0.store(peer.cell.0.load(M::LOAD), Ordering::Relaxed);
+        own.done.0.store(round, Ordering::Release);
+    }
+}
+
 fn run_litmus_impl<M: MemOrder>(iterations: u64) -> LitmusResult {
     let mut result = LitmusResult {
         iterations,
@@ -124,94 +175,31 @@ fn run_litmus_impl<M: MemOrder>(iterations: u64) -> LitmusResult {
         return result;
     }
 
-    let x = CachePadded(AtomicI32::new(0));
-    let y = CachePadded(AtomicI32::new(0));
-    let start1 = CachePadded(AtomicU64::new(0));
-    let start2 = CachePadded(AtomicU64::new(0));
-    let done1 = CachePadded(AtomicU64::new(0));
-    let done2 = CachePadded(AtomicU64::new(0));
-    let res1 = CachePadded(AtomicI32::new(0));
-    let res2 = CachePadded(AtomicI32::new(0));
+    let left = LitmusSide::new();
+    let right = LitmusSide::new();
     let stop = std::sync::atomic::AtomicBool::new(false);
 
     std::thread::scope(|scope| {
-        let stop_ref = &stop;
-        let t1 = scope.spawn(|| {
-            let mut rng = 0x1234_5678u32;
-            let mut current_round = 0u64;
-            while !stop_ref.load(Ordering::Relaxed) {
-                while start1.0.load(Ordering::Acquire) == current_round {
-                    if stop_ref.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::hint::spin_loop();
-                }
-                current_round = start1.0.load(Ordering::Acquire);
-                if stop_ref.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                let mut delay = 0u32;
-                while (xorshift32(&mut rng) & 7) != 0 && delay < 64 {
-                    delay += 1;
-                }
-                for _ in 0..delay {
-                    std::hint::spin_loop();
-                }
-
-                x.0.store(1, M::STORE);
-                let r1 = y.0.load(M::LOAD);
-                res1.0.store(r1, Ordering::Relaxed);
-                done1.0.store(current_round, Ordering::Release);
-            }
-        });
-
-        let t2 = scope.spawn(|| {
-            let mut rng = 0x8765_4321u32;
-            let mut current_round = 0u64;
-            while !stop_ref.load(Ordering::Relaxed) {
-                while start2.0.load(Ordering::Acquire) == current_round {
-                    if stop_ref.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::hint::spin_loop();
-                }
-                current_round = start2.0.load(Ordering::Acquire);
-                if stop_ref.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                let mut delay = 0u32;
-                while (xorshift32(&mut rng) & 7) != 0 && delay < 64 {
-                    delay += 1;
-                }
-                for _ in 0..delay {
-                    std::hint::spin_loop();
-                }
-
-                y.0.store(1, M::STORE);
-                let r2 = x.0.load(M::LOAD);
-                res2.0.store(r2, Ordering::Relaxed);
-                done2.0.store(current_round, Ordering::Release);
-            }
-        });
+        let t1 = scope.spawn(|| litmus_worker::<M>(&left, &right, &stop, 0x1234_5678));
+        let t2 = scope.spawn(|| litmus_worker::<M>(&right, &left, &stop, 0x8765_4321));
 
         for round in 1..=iterations {
-            x.0.store(0, Ordering::Relaxed);
-            y.0.store(0, Ordering::Relaxed);
-            start1.0.store(round, Ordering::Release);
-            start2.0.store(round, Ordering::Release);
+            left.cell.0.store(0, Ordering::Relaxed);
+            right.cell.0.store(0, Ordering::Relaxed);
+            left.start.0.store(round, Ordering::Release);
+            right.start.0.store(round, Ordering::Release);
 
-            while done1.0.load(Ordering::Acquire) != round {
+            while left.done.0.load(Ordering::Acquire) != round {
                 std::hint::spin_loop();
             }
-            while done2.0.load(Ordering::Acquire) != round {
+            while right.done.0.load(Ordering::Acquire) != round {
                 std::hint::spin_loop();
             }
 
-            let r1 = res1.0.load(Ordering::Relaxed);
-            let r2 = res2.0.load(Ordering::Relaxed);
-            match (r1, r2) {
+            match (
+                left.observed.0.load(Ordering::Relaxed),
+                right.observed.0.load(Ordering::Relaxed),
+            ) {
                 (0, 0) => result.both_zero += 1,
                 (1, 0) => result.r1_only += 1,
                 (0, 1) => result.r2_only += 1,
@@ -220,8 +208,8 @@ fn run_litmus_impl<M: MemOrder>(iterations: u64) -> LitmusResult {
         }
 
         stop.store(true, Ordering::Release);
-        start1.0.fetch_add(1, Ordering::Release);
-        start2.0.fetch_add(1, Ordering::Release);
+        left.start.0.fetch_add(1, Ordering::Release);
+        right.start.0.fetch_add(1, Ordering::Release);
         let _ = t1.join();
         let _ = t2.join();
     });

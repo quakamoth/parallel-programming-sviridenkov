@@ -3,49 +3,26 @@
 #include "pp/litmus.hpp"
 #include "pp/spsc.hpp"
 
-TEST("counter: 0 потоков возвращает 0") {
-    const auto res = pp::run_counter(0, 1000, std::memory_order_relaxed, false);
-    CHECK_EQ(res, 0u);
-}
-
-TEST("counter: 1 поток fetch_add relaxed") {
-    const auto res = pp::run_counter(1, 10000, std::memory_order_relaxed, false);
-    CHECK_EQ(res, 10000u);
-}
-
-TEST("counter: 1 поток cas seqcst") {
-    const auto res = pp::run_counter(1, 10000, std::memory_order_seq_cst, true);
-    CHECK_EQ(res, 10000u);
-}
-
-TEST("counter: 2 потока fetch_add seqcst") {
-    const auto res = pp::run_counter(2, 20000, std::memory_order_seq_cst, false);
-    CHECK_EQ(res, 40000u);
-}
-
-TEST("counter: 2 потока cas relaxed") {
-    const auto res = pp::run_counter(2, 20000, std::memory_order_relaxed, true);
-    CHECK_EQ(res, 40000u);
-}
-
-TEST("counter: 8 потоков fetch_add relaxed") {
-    const auto res = pp::run_counter(8, 10000, std::memory_order_relaxed, false);
-    CHECK_EQ(res, 80000u);
-}
-
-TEST("counter: 8 потоков cas seqcst") {
-    const auto res = pp::run_counter(8, 10000, std::memory_order_seq_cst, true);
-    CHECK_EQ(res, 80000u);
-}
-
-TEST("counter: 16 потоков fetch_add seqcst") {
-    const auto res = pp::run_counter(16, 5000, std::memory_order_seq_cst, false);
-    CHECK_EQ(res, 80000u);
-}
-
-TEST("counter: 33 потока cas relaxed") {
-    const auto res = pp::run_counter(33, 2000, std::memory_order_relaxed, true);
-    CHECK_EQ(res, 66000u);
+TEST("counter: точность при 0..33 потоках для fetch_add и cas") {
+    const struct {
+        uint64_t threads;
+        uint64_t n;
+        std::memory_order order;
+        bool cas;
+    } cases[] = {
+        {0, 1000, std::memory_order_relaxed, false},
+        {1, 10000, std::memory_order_relaxed, false},
+        {1, 10000, std::memory_order_seq_cst, true},
+        {2, 20000, std::memory_order_seq_cst, false},
+        {2, 20000, std::memory_order_relaxed, true},
+        {8, 10000, std::memory_order_relaxed, false},
+        {8, 10000, std::memory_order_seq_cst, true},
+        {16, 5000, std::memory_order_seq_cst, false},
+        {33, 2000, std::memory_order_relaxed, true},
+    };
+    for (const auto& c : cases) {
+        CHECK_EQ(pp::run_counter(c.threads, c.n, c.order, c.cas), c.threads * c.n);
+    }
 }
 
 TEST("litmus: seqcst гарантирует both_zero == 0 и сумма исходов равна N") {

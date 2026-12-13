@@ -20,10 +20,10 @@ double ms_since(Clock::time_point start) {
     return elapsed.count();
 }
 
-bool wait_until(const std::atomic<uint64_t>& counter, uint64_t target,
-                std::chrono::seconds limit = std::chrono::seconds(30)) {
+template <typename Pred>
+bool wait_until(Pred&& ready, std::chrono::seconds limit = std::chrono::seconds(30)) {
     const auto deadline = Clock::now() + limit;
-    while (counter.load(std::memory_order_relaxed) < target) {
+    while (!ready()) {
         if (Clock::now() > deadline) {
             return false;
         }
@@ -49,7 +49,7 @@ SumResult run_sum(uint32_t workers, uint64_t tasks) {
     }
 
     const uint64_t accepted = tasks - rejected;
-    if (!wait_until(completed, accepted)) {
+    if (!wait_until([&]() { return completed.load(std::memory_order_relaxed) >= accepted; })) {
         pool.shutdown(false);
         throw std::runtime_error("sum: задачи не завершились за отведённое время");
     }
@@ -167,11 +167,10 @@ NestedResult run_nested(uint32_t workers, uint64_t depth) {
         failed.store(true, std::memory_order_relaxed);
     }
 
-    const auto deadline = Clock::now() + std::chrono::seconds(30);
-    while (completed.load(std::memory_order_relaxed) < expected &&
-           !failed.load(std::memory_order_relaxed) && Clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
+    (void)wait_until([&]() {
+        return completed.load(std::memory_order_relaxed) >= expected ||
+               failed.load(std::memory_order_relaxed);
+    });
 
     pool.shutdown(true);
     if (failed.load(std::memory_order_relaxed)) {
@@ -198,7 +197,7 @@ BenchResult run_bench(uint32_t workers, uint64_t tasks) {
             throw std::runtime_error("bench: пул отклонил задачу");
         }
     }
-    if (!wait_until(completed, tasks)) {
+    if (!wait_until([&]() { return completed.load(std::memory_order_relaxed) >= tasks; })) {
         pool.shutdown(false);
         throw std::runtime_error("bench: задачи не завершились за отведённое время");
     }

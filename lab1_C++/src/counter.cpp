@@ -15,21 +15,18 @@ uint64_t run_counter_impl(uint64_t threads, uint64_t n, bool cas) {
     }
 
     std::atomic<uint64_t> counter{0};
-    std::vector<std::thread> workers;
-    workers.reserve(threads);
-
-    for (uint64_t i = 0; i < threads; ++i) {
-        workers.emplace_back([&counter, n, cas]() {
-            if (cas) {
-                increment_cas<Order>(counter, n);
-            } else {
-                increment_fetch_add<Order>(counter, n);
-            }
-        });
-    }
-
-    for (auto& t : workers) {
-        t.join();
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(threads);
+        for (uint64_t i = 0; i < threads; ++i) {
+            workers.emplace_back([&counter, n, cas]() {
+                if (cas) {
+                    increment_cas<Order>(counter, n);
+                } else {
+                    increment_fetch_add<Order>(counter, n);
+                }
+            });
+        }
     }
 
     return counter.load(std::memory_order_seq_cst);

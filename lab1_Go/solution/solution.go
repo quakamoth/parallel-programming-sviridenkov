@@ -91,72 +91,49 @@ type paddedUint64 struct {
 	_ [CacheLine - 8]byte
 }
 
-func RunLitmusSeqCst(iterations uint64) LitmusResult {
+func runLitmusDriver(iterations uint64, reset func(), step [2]func() int32) LitmusResult {
 	result := LitmusResult{Iterations: iterations}
 	if iterations == 0 {
 		return result
 	}
 
-	var x, y paddedAtomicInt32
-	var start1, start2, done1, done2 paddedUint64
-	var res1, res2 paddedAtomicInt32
+	var start, done [2]paddedUint64
+	var res [2]paddedAtomicInt32
 	var stop atomic.Bool
-
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	go func() {
-		defer wg.Done()
-		var round uint64
-		for !stop.Load() {
-			for start1.v.Load() == round {
+	for side := range 2 {
+		go func(id int) {
+			defer wg.Done()
+			var round uint64
+			for !stop.Load() {
+				for start[id].v.Load() == round {
+					if stop.Load() {
+						return
+					}
+				}
+				round = start[id].v.Load()
 				if stop.Load() {
 					return
 				}
+				res[id].v.Store(step[id]())
+				done[id].v.Store(round)
 			}
-			round = start1.v.Load()
-			if stop.Load() {
-				return
-			}
-
-			x.v.Store(1)
-			res1.v.Store(y.v.Load())
-			done1.v.Store(round)
-		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		var round uint64
-		for !stop.Load() {
-			for start2.v.Load() == round {
-				if stop.Load() {
-					return
-				}
-			}
-			round = start2.v.Load()
-			if stop.Load() {
-				return
-			}
-
-			y.v.Store(1)
-			res2.v.Store(x.v.Load())
-			done2.v.Store(round)
-		}
-	}()
+		}(side)
+	}
 
 	for round := uint64(1); round <= iterations; round++ {
-		x.v.Store(0)
-		y.v.Store(0)
-		start1.v.Store(round)
-		start2.v.Store(round)
+		reset()
+		start[0].v.Store(round)
+		start[1].v.Store(round)
 
-		for done1.v.Load() != round {
+		for done[0].v.Load() != round {
 		}
-		for done2.v.Load() != round {
+		for done[1].v.Load() != round {
 		}
 
-		switch r1, r2 := res1.v.Load(), res2.v.Load(); {
+		switch r1, r2 := res[0].v.Load(), res[1].v.Load(); {
 		case r1 == 0 && r2 == 0:
 			result.BothZero++
 		case r1 == 1 && r2 == 0:
@@ -169,10 +146,22 @@ func RunLitmusSeqCst(iterations uint64) LitmusResult {
 	}
 
 	stop.Store(true)
-	start1.v.Add(1)
-	start2.v.Add(1)
+	start[0].v.Add(1)
+	start[1].v.Add(1)
 	wg.Wait()
 	return result
+}
+
+func RunLitmusSeqCst(iterations uint64) LitmusResult {
+	var x, y paddedAtomicInt32
+	return runLitmusDriver(
+		iterations,
+		func() { x.v.Store(0); y.v.Store(0) },
+		[2]func() int32{
+			func() int32 { x.v.Store(1); return y.v.Load() },
+			func() int32 { y.v.Store(1); return x.v.Load() },
+		},
+	)
 }
 
 func xorshift32(state *uint32) uint32 {
@@ -189,108 +178,31 @@ func randomDelay(state *uint32) uint32 {
 	for (xorshift32(state) & 7) != 0 && delay < 64 {
 		delay++
 	}
-	for i := 0; i < delay; i++ {
+	for range delay {
 		xorshift32(state)
 	}
 	return *state
 }
 
 func RunLitmusRelaxed(iterations uint64) LitmusResult {
-	result := LitmusResult{Iterations: iterations}
-	if iterations == 0 {
-		return result
-	}
-
 	var x, y paddedInt32
-	var start1, start2, done1, done2 paddedUint64
-	var res1, res2 paddedInt32
-	var stop atomic.Bool
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		var round uint64
-		var rng uint32 = 0x12345678
-		var delaySink uint32
-		var doneSink atomic.Uint32
-		for !stop.Load() {
-			for start1.v.Load() == round {
-				if stop.Load() {
-					doneSink.Store(delaySink)
-					return
-				}
-			}
-			round = start1.v.Load()
-			if stop.Load() {
-				doneSink.Store(delaySink)
-				return
-			}
-
-			delaySink ^= randomDelay(&rng)
-			x.v = 1
-			res1.v = y.v
-			done1.v.Store(round)
-		}
-		doneSink.Store(delaySink)
-	}()
-
-	go func() {
-		defer wg.Done()
-		var round uint64
-		var rng uint32 = 0x87654321
-		var delaySink uint32
-		var doneSink atomic.Uint32
-		for !stop.Load() {
-			for start2.v.Load() == round {
-				if stop.Load() {
-					doneSink.Store(delaySink)
-					return
-				}
-			}
-			round = start2.v.Load()
-			if stop.Load() {
-				doneSink.Store(delaySink)
-				return
-			}
-
-			delaySink ^= randomDelay(&rng)
-			y.v = 1
-			res2.v = x.v
-			done2.v.Store(round)
-		}
-		doneSink.Store(delaySink)
-	}()
-
-	for round := uint64(1); round <= iterations; round++ {
-		x.v = 0
-		y.v = 0
-		start1.v.Store(round)
-		start2.v.Store(round)
-
-		for done1.v.Load() != round {
-		}
-		for done2.v.Load() != round {
-		}
-
-		switch r1, r2 := res1.v, res2.v; {
-		case r1 == 0 && r2 == 0:
-			result.BothZero++
-		case r1 == 1 && r2 == 0:
-			result.R1Only++
-		case r1 == 0 && r2 == 1:
-			result.R2Only++
-		default:
-			result.BothOne++
+	makeSide := func(seed uint32, own, peer *paddedInt32) func() int32 {
+		rng := seed
+		var local uint32
+		var sink atomic.Uint32
+		return func() int32 {
+			local ^= randomDelay(&rng)
+			own.v = 1
+			got := peer.v
+			sink.Store(local)
+			return got
 		}
 	}
-
-	stop.Store(true)
-	start1.v.Add(1)
-	start2.v.Add(1)
-	wg.Wait()
-	return result
+	return runLitmusDriver(
+		iterations,
+		func() { x.v = 0; y.v = 0 },
+		[2]func() int32{makeSide(0x12345678, &x, &y), makeSide(0x87654321, &y, &x)},
+	)
 }
 
 func RunLitmus(iterations uint64, order Ordering) LitmusResult {

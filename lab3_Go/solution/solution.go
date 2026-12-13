@@ -11,23 +11,19 @@ const cacheLine = 64
 
 type SpinLock struct {
 	locked atomic.Bool
-	_      [cacheLine - 4]byte
+	_      [cacheLine - 1]byte
 }
 
 func (s *SpinLock) Lock() {
 	if !s.locked.Swap(true) {
 		return
 	}
-
-	backoff := uint32(1)
-	var rng uint32 = 0x9E3779B9
-	for {
+	for backoff := 1; ; {
 		for s.locked.Load() {
-			delay := backoff + xorshift32(&rng)%backoff
-			for i := uint32(0); i < delay; i++ {
+			for range backoff {
 				runtime.Gosched()
 			}
-			if backoff < 1024 {
+			if backoff < 64 {
 				backoff *= 2
 			}
 		}
@@ -40,15 +36,6 @@ func (s *SpinLock) Lock() {
 func (s *SpinLock) TryLock() bool { return !s.locked.Swap(true) }
 func (s *SpinLock) Unlock()       { s.locked.Store(false) }
 
-func xorshift32(state *uint32) uint32 {
-	x := *state
-	x ^= x << 13
-	x ^= x >> 17
-	x ^= x << 5
-	*state = x
-	return x
-}
-
 const spinBeforePark = 64
 
 type WaitQueue struct {
@@ -58,23 +45,17 @@ type WaitQueue struct {
 }
 
 func (q *WaitQueue) Push() (int, chan struct{}) {
+	parked := make(chan struct{}, 1)
 	q.guard.Lock()
-	slot := -1
-	var parked chan struct{}
-	for i := range q.slots {
-		if q.slots[i] == nil {
-			parked = make(chan struct{}, 1)
+	defer q.guard.Unlock()
+	for i, ch := range q.slots {
+		if ch == nil {
 			q.slots[i] = parked
-			slot = i
-			break
+			return i, parked
 		}
 	}
-	if slot == -1 {
-		parked = make(chan struct{}, 1)
-		slot = len(q.slots)
-		q.slots = append(q.slots, parked)
-	}
-	q.guard.Unlock()
+	slot := len(q.slots)
+	q.slots = append(q.slots, parked)
 	return slot, parked
 }
 
@@ -82,30 +63,28 @@ func (q *WaitQueue) Remove(slot int, ch chan struct{}) bool {
 	if slot < 0 {
 		return false
 	}
-	removed := false
 	q.guard.Lock()
+	defer q.guard.Unlock()
 	if slot < len(q.slots) && q.slots[slot] == ch {
 		q.slots[slot] = nil
-		removed = true
+		return true
 	}
-	q.guard.Unlock()
-	return removed
+	return false
 }
 
 func (q *WaitQueue) Park(ch chan struct{}) { <-ch }
 
 func (q *WaitQueue) WakeOne() {
-	var target chan struct{}
 	q.guard.Lock()
-	for i := range q.slots {
-		if q.slots[i] != nil {
-			target = q.slots[i]
+	var target chan struct{}
+	for i, ch := range q.slots {
+		if ch != nil {
+			target = ch
 			q.slots[i] = nil
 			break
 		}
 	}
 	q.guard.Unlock()
-
 	if target != nil {
 		select {
 		case target <- struct{}{}:
@@ -115,28 +94,24 @@ func (q *WaitQueue) WakeOne() {
 }
 
 func (q *WaitQueue) WakeAll() {
-	var targets []chan struct{}
 	q.guard.Lock()
-	for i := range q.slots {
-		if q.slots[i] != nil {
-			targets = append(targets, q.slots[i])
-			q.slots[i] = nil
-		}
-	}
+	targets := q.slots
+	q.slots = nil
 	q.guard.Unlock()
-
 	for _, ch := range targets {
-		select {
-		case ch <- struct{}{}:
-		default:
+		if ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
 
 const (
-	mutexFree    uint32 = 0
-	mutexLocked  uint32 = 1
-	mutexWaiting uint32 = 2
+	mutexFree uint32 = iota
+	mutexLocked
+	mutexWaiting
 )
 
 type Mutex struct {
@@ -147,17 +122,15 @@ type Mutex struct {
 }
 
 func (m *Mutex) Lock() {
-	if m.state.CompareAndSwap(mutexFree, mutexLocked) {
+	if m.TryLock() {
 		return
 	}
-
-	for i := 0; i < spinBeforePark; i++ {
-		if m.state.Load() == mutexFree && m.state.CompareAndSwap(mutexFree, mutexLocked) {
+	for range spinBeforePark {
+		if m.state.Load() == mutexFree && m.TryLock() {
 			return
 		}
 		runtime.Gosched()
 	}
-
 	for {
 		slot, ch := m.queue.Push()
 		if m.state.Swap(mutexWaiting) == mutexFree {
@@ -171,18 +144,7 @@ func (m *Mutex) Lock() {
 }
 
 func (m *Mutex) TryLock() bool { return m.state.CompareAndSwap(mutexFree, mutexLocked) }
-
-func (m *Mutex) Unlock() {
-	if m.state.Swap(mutexFree) == mutexLocked {
-		return
-	}
-	m.queue.WakeOne()
-}
-
-func (m *Mutex) Guard() func() {
-	m.Lock()
-	return m.Unlock
-}
+func (m *Mutex) Unlock()       { if m.state.Swap(mutexFree) != mutexLocked { m.queue.WakeOne() } }
 
 type CondVar struct {
 	guard         SpinLock
@@ -192,19 +154,17 @@ type CondVar struct {
 }
 
 func NewCondVar() *CondVar {
-	c := &CondVar{}
-	c.generation = make(chan struct{})
-	return c
+	return &CondVar{generation: make(chan struct{})}
 }
 
 func (c *CondVar) Wait(m *Mutex) {
 	c.guard.Lock()
-	generation := c.generation
+	gen := c.generation
 	c.guard.Unlock()
 
 	c.waiters.Add(1)
 	m.Unlock()
-	<-generation
+	<-gen
 	c.waiters.Add(-1)
 	m.Lock()
 }
@@ -223,13 +183,10 @@ func (c *CondVar) notify() {
 	c.guard.Unlock()
 }
 
-func (c *CondVar) NotifyOne() { c.notify() }
-
-func (c *CondVar) NotifyAll() { c.notify() }
-
+func (c *CondVar) NotifyOne()            { c.notify() }
+func (c *CondVar) NotifyAll()            { c.notify() }
 func (c *CondVar) Notifications() uint64 { return c.notifications.Load() }
-
-func (c *CondVar) Waiters() int32 { return c.waiters.Load() }
+func (c *CondVar) Waiters() int32        { return c.waiters.Load() }
 
 type Semaphore struct {
 	permits atomic.Uint32
@@ -244,11 +201,11 @@ func NewSemaphore(permits uint32) *Semaphore {
 
 func (s *Semaphore) tryTake() bool {
 	for {
-		current := s.permits.Load()
-		if current == 0 {
+		cur := s.permits.Load()
+		if cur == 0 {
 			return false
 		}
-		if s.permits.CompareAndSwap(current, current-1) {
+		if s.permits.CompareAndSwap(cur, cur-1) {
 			return true
 		}
 	}
@@ -259,7 +216,6 @@ func (s *Semaphore) Acquire() {
 		if s.tryTake() {
 			return
 		}
-
 		slot, ch := s.queue.Push()
 		if s.tryTake() {
 			if !s.queue.Remove(slot, ch) {
@@ -300,17 +256,14 @@ func NewBarrier(parties uint32) *Barrier {
 	if parties == 0 {
 		parties = 1
 	}
-	b := &Barrier{parties: parties}
-	b.generation = make(chan struct{})
-	return b
+	return &Barrier{parties: parties, generation: make(chan struct{})}
 }
 
 func (b *Barrier) ArriveAndWait() bool {
 	b.guard.Lock()
-	generation := b.generation
-	arrived := b.arrived.Add(1)
+	gen := b.generation
 	leader := false
-	if arrived == b.parties {
+	if b.arrived.Add(1) == b.parties {
 		b.arrived.Store(0)
 		b.generationID.Add(1)
 		close(b.generation)
@@ -318,15 +271,13 @@ func (b *Barrier) ArriveAndWait() bool {
 		leader = true
 	}
 	b.guard.Unlock()
-
 	if !leader {
-		<-generation
+		<-gen
 	}
 	return leader
 }
 
-func (b *Barrier) Parties() uint32 { return b.parties }
-
+func (b *Barrier) Parties() uint32    { return b.parties }
 func (b *Barrier) Generation() uint32 { return b.generationID.Load() }
 
 type Latch struct {
@@ -351,15 +302,15 @@ func (l *Latch) CountDown(n uint32) {
 		return
 	}
 	for {
-		current := l.remaining.Load()
-		if current == 0 {
+		cur := l.remaining.Load()
+		if cur == 0 {
 			return
 		}
 		next := uint32(0)
-		if current > n {
-			next = current - n
+		if cur > n {
+			next = cur - n
 		}
-		if l.remaining.CompareAndSwap(current, next) {
+		if l.remaining.CompareAndSwap(cur, next) {
 			if next == 0 && l.once.CompareAndSwap(false, true) {
 				l.guard.Lock()
 				close(l.opened)
@@ -371,10 +322,7 @@ func (l *Latch) CountDown(n uint32) {
 }
 
 func (l *Latch) Wait() {
-	for {
-		if l.remaining.Load() == 0 {
-			return
-		}
+	for l.remaining.Load() != 0 {
 		l.guard.Lock()
 		opened := l.opened
 		l.guard.Unlock()
@@ -388,61 +336,47 @@ func (l *Latch) Wait() {
 	}
 }
 
-func (l *Latch) TryWait() bool { return l.remaining.Load() == 0 }
-
-func (l *Latch) ArriveAndWait(n uint32) {
-	l.CountDown(n)
-	l.Wait()
-}
-
-func (l *Latch) Remaining() uint32 { return l.remaining.Load() }
-
+func (l *Latch) TryWait() bool            { return l.remaining.Load() == 0 }
+func (l *Latch) ArriveAndWait(n uint32)   { l.CountDown(n); l.Wait() }
+func (l *Latch) Remaining() uint32        { return l.remaining.Load() }
 func (l *Latch) PrematureWakeups() uint64 { return l.premature.Load() }
 
 type BoundedQueue[T any] struct {
 	mutex    Mutex
 	notEmpty *CondVar
 	notFull  *CondVar
-
 	buffer   []T
 	head     int
 	tail     int
 	size     int
 	capacity int
-
-	closed bool
+	closed   bool
 }
 
 func NewBoundedQueue[T any](capacity int) *BoundedQueue[T] {
 	if capacity < 1 {
 		capacity = 1
 	}
-	q := &BoundedQueue[T]{
+	return &BoundedQueue[T]{
 		notEmpty: NewCondVar(),
 		notFull:  NewCondVar(),
 		buffer:   make([]T, capacity),
 		capacity: capacity,
 	}
-	return q
 }
 
 func (q *BoundedQueue[T]) Capacity() int { return q.capacity }
 
 func (q *BoundedQueue[T]) Push(value T) bool {
 	q.mutex.Lock()
-
-	q.notFull.WaitUntil(&q.mutex, func() bool {
-		return q.size < q.capacity || q.closed
-	})
+	q.notFull.WaitUntil(&q.mutex, func() bool { return q.size < q.capacity || q.closed })
 	if q.closed {
 		q.mutex.Unlock()
 		return false
 	}
-
 	q.buffer[q.tail] = value
 	q.tail = (q.tail + 1) % q.capacity
 	q.size++
-
 	q.mutex.Unlock()
 	q.notEmpty.NotifyOne()
 	return true
@@ -450,22 +384,16 @@ func (q *BoundedQueue[T]) Push(value T) bool {
 
 func (q *BoundedQueue[T]) Pop() (T, bool) {
 	var zero T
-
 	q.mutex.Lock()
-
-	q.notEmpty.WaitUntil(&q.mutex, func() bool {
-		return q.size > 0 || q.closed
-	})
+	q.notEmpty.WaitUntil(&q.mutex, func() bool { return q.size > 0 || q.closed })
 	if q.size == 0 {
 		q.mutex.Unlock()
 		return zero, false
 	}
-
 	value := q.buffer[q.head]
 	q.buffer[q.head] = zero
 	q.head = (q.head + 1) % q.capacity
 	q.size--
-
 	q.mutex.Unlock()
 	q.notFull.NotifyOne()
 	return value, true
@@ -475,7 +403,6 @@ func (q *BoundedQueue[T]) Close() {
 	q.mutex.Lock()
 	q.closed = true
 	q.mutex.Unlock()
-
 	q.notEmpty.NotifyAll()
 	q.notFull.NotifyAll()
 }
@@ -531,8 +458,8 @@ type BenchResult struct {
 
 func raiseMax(target *atomic.Uint32, candidate uint32) {
 	for {
-		previous := target.Load()
-		if candidate <= previous || target.CompareAndSwap(previous, candidate) {
+		prev := target.Load()
+		if candidate <= prev || target.CompareAndSwap(prev, candidate) {
 			return
 		}
 	}
@@ -542,124 +469,95 @@ func RunSemaphore(threads int, permits uint32, perThread uint64) SemaphoreResult
 	if permits == 0 {
 		permits = 1
 	}
-	semaphore := NewSemaphore(permits)
+	sem := NewSemaphore(permits)
 	var total atomic.Uint64
 	var inside, maxInside atomic.Uint32
-
 	var wg sync.WaitGroup
 	wg.Add(threads)
-	for i := 0; i < threads; i++ {
+	for range threads {
 		go func() {
 			defer wg.Done()
-			for j := uint64(0); j < perThread; j++ {
-				semaphore.Acquire()
+			for range perThread {
+				sem.Acquire()
 				raiseMax(&maxInside, inside.Add(1))
 				total.Add(1)
 				inside.Add(^uint32(0))
-				semaphore.Release(1)
+				sem.Release(1)
 			}
 		}()
 	}
 	wg.Wait()
-
-	return SemaphoreResult{
-		Total:     total.Load(),
-		Expected:  uint64(threads) * perThread,
-		MaxInside: maxInside.Load(),
-		Permits:   semaphore.Available(),
-	}
+	return SemaphoreResult{total.Load(), uint64(threads) * perThread, maxInside.Load(), sem.Available()}
 }
 
 func RunQueue(producers, consumers int, items uint64, capacity int) QueueResult {
 	queue := NewBoundedQueue[uint64](capacity)
 	var produced, consumed, sum atomic.Uint64
-
-	var producerGroup sync.WaitGroup
-	producerGroup.Add(producers)
-	for p := 0; p < producers; p++ {
-		go func(index int) {
-			defer producerGroup.Done()
-			value := uint64(index) + 1
-			for value <= items {
-				if !queue.Push(value) {
+	var prodWG, consWG sync.WaitGroup
+	prodWG.Add(producers)
+	for p := range producers {
+		go func(idx int) {
+			defer prodWG.Done()
+			for v := uint64(idx) + 1; v <= items; v += uint64(producers) {
+				if !queue.Push(v) {
 					return
 				}
 				produced.Add(1)
-				value += uint64(producers)
 			}
 		}(p)
 	}
-
-	var consumerGroup sync.WaitGroup
-	consumerGroup.Add(consumers)
-	for c := 0; c < consumers; c++ {
+	consWG.Add(consumers)
+	for range consumers {
 		go func() {
-			defer consumerGroup.Done()
+			defer consWG.Done()
 			for {
-				value, ok := queue.Pop()
+				v, ok := queue.Pop()
 				if !ok {
 					return
 				}
-				sum.Add(value)
+				sum.Add(v)
 				consumed.Add(1)
 			}
 		}()
 	}
-
 	if consumers == 0 {
 		queue.Close()
 	}
-	producerGroup.Wait()
+	prodWG.Wait()
 	queue.Close()
-	consumerGroup.Wait()
-
-	return QueueResult{
-		Produced:    produced.Load(),
-		Consumed:    consumed.Load(),
-		Sum:         sum.Load(),
-		ExpectedSum: items * (items + 1) / 2,
-	}
+	consWG.Wait()
+	return QueueResult{produced.Load(), consumed.Load(), sum.Load(), items * (items + 1) / 2}
 }
 
 func RunBarrier(threads int, rounds uint64) BarrierResult {
 	barrier := NewBarrier(uint32(threads))
 	var arrivals, leaders, violations atomic.Uint64
-
 	var wg sync.WaitGroup
 	wg.Add(threads)
-	for i := 0; i < threads; i++ {
+	for range threads {
 		go func() {
 			defer wg.Done()
-			for round := uint64(0); round < rounds; round++ {
+			for round := range rounds {
 				arrivals.Add(1)
 				if barrier.ArriveAndWait() {
 					leaders.Add(1)
 				}
-				expected := uint64(threads) * (round + 1)
-				if arrivals.Load() < expected || barrier.Generation() != uint32(round+1) {
+				if arrivals.Load() < uint64(threads)*(round+1) || barrier.Generation() != uint32(round+1) {
 					violations.Add(1)
 				}
 			}
 		}()
 	}
 	wg.Wait()
-
-	return BarrierResult{
-		Leaders:         leaders.Load(),
-		Violations:      violations.Load(),
-		Rounds:          rounds,
-		Threads:         uint32(threads),
-		ExpectedLeaders: rounds,
-	}
+	return BarrierResult{leaders.Load(), violations.Load(), rounds, uint32(threads), rounds}
 }
 
 func RunLatch(threads int) LatchResult {
 	latch := NewLatch(uint32(threads))
 	var completed atomic.Uint64
-
 	var wg sync.WaitGroup
 	wg.Add(threads)
-	for i := 0; i < threads; i++ {
+	for range threads {
 		go func() {
 			defer wg.Done()
 			latch.CountDown(1)
@@ -668,30 +566,22 @@ func RunLatch(threads int) LatchResult {
 		}()
 	}
 	wg.Wait()
-
-	return LatchResult{
-		Threads:   uint32(threads),
-		Completed: completed.Load(),
-		Premature: latch.PrematureWakeups(),
-	}
+	return LatchResult{uint32(threads), completed.Load(), latch.PrematureWakeups()}
 }
 
 func RunNotifyStorm(consumers int, items uint64) StormResult {
 	queue := NewBoundedQueue[uint64](16)
 	var consumed atomic.Uint64
-	stop := atomic.Bool{}
-
+	var stop atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(consumers + 2)
-
 	go func() {
 		defer wg.Done()
 		for !stop.Load() {
 			queue.NotifySpuriously()
 		}
 	}()
-
-	for c := 0; c < consumers; c++ {
+	for range consumers {
 		go func() {
 			defer wg.Done()
 			for {
@@ -702,7 +592,6 @@ func RunNotifyStorm(consumers int, items uint64) StormResult {
 			}
 		}()
 	}
-
 	if consumers == 0 {
 		queue.Close()
 	}
@@ -712,30 +601,23 @@ func RunNotifyStorm(consumers int, items uint64) StormResult {
 			queue.Close()
 			stop.Store(true)
 		}()
-		for value := uint64(1); value <= items; value++ {
-			if !queue.Push(value) {
+		for v := uint64(1); v <= items; v++ {
+			if !queue.Push(v) {
 				return
 			}
 		}
 	}()
-
 	wg.Wait()
-
-	return StormResult{
-		Consumed:      consumed.Load(),
-		Expected:      items,
-		Notifications: queue.Notifications(),
-	}
+	return StormResult{consumed.Load(), items, queue.Notifications()}
 }
 
 func RunBenchQueue(producers, consumers int, items uint64, capacity int) BenchResult {
 	start := time.Now()
 	result := RunQueue(producers, consumers, items, capacity)
-	seconds := time.Since(start).Seconds()
-
+	sec := time.Since(start).Seconds()
 	perSec := 0.0
-	if seconds > 0 {
-		perSec = float64(result.Consumed) / seconds
+	if sec > 0 {
+		perSec = float64(result.Consumed) / sec
 	}
-	return BenchResult{Items: result.Consumed, Seconds: seconds, ItemsPerSec: perSec}
+	return BenchResult{result.Consumed, sec, perSec}
 }

@@ -60,10 +60,11 @@ func TestMutexKeepsOneInside(t *testing.T) {
 	}
 }
 
-func TestMutexGuardReleases(t *testing.T) {
+func TestMutexDeferReleases(t *testing.T) {
 	var mutex Mutex
 	func() {
-		defer mutex.Guard()()
+		mutex.Lock()
+		defer mutex.Unlock()
 		if mutex.TryLock() {
 			t.Fatal("пока держим — TryLock обязан провалиться")
 		}
@@ -237,16 +238,16 @@ func TestRwlockTryVariants(t *testing.T) {
 	}
 }
 
-func TestGuardHelperReleases(t *testing.T) {
+func TestDeferUnlockAcrossGoroutine(t *testing.T) {
 	var mutex Mutex
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		release := mutex.Guard()
-		defer release()
+		mutex.Lock()
+		defer mutex.Unlock()
 		if mutex.TryLock() {
-			t.Error("внутри guard блокировка обязана быть занята")
+			t.Error("внутри критической секции блокировка обязана быть занята")
 		}
 	}()
 	wg.Wait()

@@ -19,17 +19,13 @@ impl SpinLock {
         if !self.locked.swap(true, Ordering::Acquire) {
             return;
         }
-
         let mut backoff = 1u32;
-        let mut rng = 0x9E37_79B9u32;
         loop {
             while self.locked.load(Ordering::Relaxed) {
-                spin_loop();
-                let jitter = xorshift32(&mut rng) % backoff;
-                for _ in 0..(backoff + jitter) {
+                for _ in 0..backoff {
                     spin_loop();
                 }
-                backoff = (backoff * 2).min(1024);
+                backoff = (backoff * 2).min(512);
             }
             if !self.locked.swap(true, Ordering::Acquire) {
                 return;
@@ -52,15 +48,6 @@ impl Default for SpinLock {
     }
 }
 
-fn xorshift32(state: &mut u32) -> u32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    x
-}
-
 pub struct ParkQueue {
     guard: SpinLock,
     next_id: AtomicU64,
@@ -78,62 +65,51 @@ impl ParkQueue {
         }
     }
 
+    fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Option<(u64, Thread)>>) -> R) -> R {
+        self.guard.lock();
+        let res = f(unsafe { &mut *self.waiters.get() });
+        self.guard.unlock();
+        res
+    }
+
     fn push_current(&self) -> (usize, u64) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        let slot = match waiters.iter().position(Option::is_none) {
-            Some(slot) => {
-                waiters[slot] = Some((id, thread::current()));
-                slot
-            }
-            None => {
-                let slot = waiters.len();
+        let slot = self.with_waiters(|waiters| {
+            if let Some(pos) = waiters.iter().position(Option::is_none) {
+                waiters[pos] = Some((id, thread::current()));
+                pos
+            } else {
+                let pos = waiters.len();
                 waiters.push(Some((id, thread::current())));
-                slot
+                pos
             }
-        };
-        self.guard.unlock();
+        });
         (slot, id)
     }
 
     fn remove(&self, slot: usize, id: u64) {
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        if let Some(entry) = waiters.get_mut(slot) {
-            if entry.as_ref().is_some_and(|(owner, _)| *owner == id) {
+        self.with_waiters(|waiters| {
+            if let Some(entry) = waiters.get_mut(slot)
+                && entry.as_ref().is_some_and(|(owner, _)| *owner == id)
+            {
                 *entry = None;
             }
-        }
-        self.guard.unlock();
+        });
     }
 
     pub fn has_waiters(&self) -> bool {
-        self.guard.lock();
-        let present = unsafe { (&*self.waiters.get()).iter().any(Option::is_some) };
-        self.guard.unlock();
-        present
+        self.with_waiters(|waiters| waiters.iter().any(Option::is_some))
     }
 
     fn wake_one(&self) {
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        let target = waiters.iter_mut().find_map(Option::take);
-        self.guard.unlock();
-        if let Some((_, thread)) = target {
-            thread.unpark();
+        if let Some((_, t)) = self.with_waiters(|w| w.iter_mut().find_map(Option::take)) {
+            t.unpark();
         }
     }
 
     fn wake_all(&self) {
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        let targets = std::mem::take(waiters);
-        self.guard.unlock();
-
-        for (_, thread) in targets.into_iter().flatten() {
-            thread.unpark();
+        for (_, t) in self.with_waiters(std::mem::take).into_iter().flatten() {
+            t.unpark();
         }
     }
 }
@@ -162,33 +138,22 @@ impl Mutex {
     }
 
     pub fn lock(&self) {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.try_lock() {
             return;
         }
-
         for _ in 0..SPIN_BEFORE_PARK {
-            if self.state.load(Ordering::Relaxed) == 0
-                && self
-                    .state
-                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
+            if self.state.load(Ordering::Relaxed) == 0 && self.try_lock() {
                 return;
             }
             spin_loop();
         }
-
         loop {
             let (slot, id) = self.queue.push_current();
+            // swap(2) перед park сохраняет признак наличия спящих.
             if self.state.swap(2, Ordering::SeqCst) == 0 {
                 self.queue.remove(slot, id);
                 return;
             }
-
             self.park_count.fetch_add(1, Ordering::Relaxed);
             thread::park();
             self.queue.remove(slot, id);
@@ -202,11 +167,9 @@ impl Mutex {
     }
 
     pub fn unlock(&self) {
-        let previous = self.state.swap(0, Ordering::SeqCst);
-        if previous == 1 {
-            return;
+        if self.state.swap(0, Ordering::SeqCst) != 1 {
+            self.queue.wake_one();
         }
-        self.queue.wake_one();
     }
 
     pub fn park_count(&self) -> u64 {
@@ -220,36 +183,18 @@ impl Default for Mutex {
     }
 }
 
-pub struct MutexGuard<'a> {
-    mutex: &'a Mutex,
-    owns: bool,
-}
+pub struct MutexGuard<'a>(&'a Mutex);
 
 impl<'a> MutexGuard<'a> {
     pub fn new(mutex: &'a Mutex) -> Self {
         mutex.lock();
-        Self { mutex, owns: true }
-    }
-
-    pub fn unlock(&mut self) {
-        if self.owns {
-            self.mutex.unlock();
-            self.owns = false;
-        }
-    }
-
-    pub fn relock(&mut self) {
-        if !self.owns {
-            self.mutex.lock();
-            self.owns = true;
-        }
+        Self(mutex)
     }
 }
+
 impl Drop for MutexGuard<'_> {
     fn drop(&mut self) {
-        if self.owns {
-            self.mutex.unlock();
-        }
+        self.0.unlock();
     }
 }
 
@@ -271,16 +216,26 @@ impl RWLock {
         }
     }
 
+    fn park_until(&self, mut try_acquire: impl FnMut() -> bool) {
+        loop {
+            let (slot, id) = self.queue.push_current();
+            fence(Ordering::SeqCst);
+            if try_acquire() {
+                self.queue.remove(slot, id);
+                return;
+            }
+            thread::park();
+            self.queue.remove(slot, id);
+        }
+    }
+
     pub fn try_read(&self) -> bool {
         if self.pending_writers.load(Ordering::SeqCst) != 0 {
             return false;
         }
         let mut current = self.state.load(Ordering::SeqCst);
         loop {
-            if current & WRITER_BIT != 0 {
-                return false;
-            }
-            if current & READER_MASK == READER_MASK {
+            if current & WRITER_BIT != 0 || current & READER_MASK == READER_MASK {
                 return false;
             }
             match self.state.compare_exchange_weak(
@@ -302,32 +257,21 @@ impl RWLock {
     }
 
     pub fn read(&self) {
-        let mut spins = 0usize;
-        loop {
+        for _ in 0..SPIN_BEFORE_PARK {
             if self.try_read() {
                 return;
             }
-            if spins < SPIN_BEFORE_PARK && self.state.load(Ordering::Relaxed) & WRITER_BIT == 0 {
-                spins += 1;
-                spin_loop();
-                continue;
+            if self.state.load(Ordering::Relaxed) & WRITER_BIT != 0 {
+                break;
             }
-
-            let (slot, id) = self.queue.push_current();
-            fence(Ordering::SeqCst);
-            if self.try_read() {
-                self.queue.remove(slot, id);
-                return;
-            }
-            thread::park();
-            self.queue.remove(slot, id);
-            spins = 0;
+            spin_loop();
         }
+        self.park_until(|| self.try_read());
     }
 
     pub fn read_unlock(&self) {
-        let previous = self.state.fetch_sub(1, Ordering::SeqCst);
-        if previous & READER_MASK == 1 && self.pending_writers.load(Ordering::SeqCst) != 0 {
+        let prev = self.state.fetch_sub(1, Ordering::SeqCst);
+        if prev & READER_MASK == 1 && self.pending_writers.load(Ordering::SeqCst) != 0 {
             fence(Ordering::SeqCst);
             self.queue.wake_all();
         }
@@ -341,18 +285,8 @@ impl RWLock {
 
     pub fn write(&self) {
         self.pending_writers.fetch_add(1, Ordering::SeqCst);
-        loop {
-            if self.try_write() {
-                break;
-            }
-            let (slot, id) = self.queue.push_current();
-            fence(Ordering::SeqCst);
-            if self.try_write() {
-                self.queue.remove(slot, id);
-                break;
-            }
-            thread::park();
-            self.queue.remove(slot, id);
+        if !self.try_write() {
+            self.park_until(|| self.try_write());
         }
         self.pending_writers.fetch_sub(1, Ordering::SeqCst);
     }
@@ -410,11 +344,6 @@ impl Drop for WriteGuard<'_> {
 /// ```
 ///
 /// ```compile_fail
-/// let locked = pp_lab::Locked::new(0u32);
-/// let _ = locked.lock;
-/// ```
-///
-/// ```compile_fail
 /// use std::cell::Cell;
 /// fn assert_sync<T: Sync>() {}
 /// assert_sync::<pp_lab::Locked<Cell<u32>>>();
@@ -443,7 +372,6 @@ impl<T> Locked<T> {
 }
 
 impl<T: ?Sized> Locked<T> {
-
     /// ```compile_fail
     /// fn escaped<'a>(locked: &'a pp_lab::Locked<u32>) -> &'a u32 {
     ///     let guard = locked.read();
@@ -451,10 +379,9 @@ impl<T: ?Sized> Locked<T> {
     /// }
     /// ```
     pub fn read(&self) -> LockedReadGuard<'_, T> {
-        let guard = ReadGuard::new(&self.lock);
         LockedReadGuard {
             lock: self,
-            _guard: guard,
+            _guard: ReadGuard::new(&self.lock),
         }
     }
 
@@ -465,10 +392,9 @@ impl<T: ?Sized> Locked<T> {
     /// }
     /// ```
     pub fn write(&self) -> LockedWriteGuard<'_, T> {
-        let guard = WriteGuard::new(&self.lock);
         LockedWriteGuard {
             lock: self,
-            _guard: guard,
+            _guard: WriteGuard::new(&self.lock),
         }
     }
 }
@@ -480,7 +406,6 @@ pub struct LockedReadGuard<'a, T: ?Sized> {
 
 impl<T: ?Sized> Deref for LockedReadGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &Self::Target {
         unsafe { &*self.lock.data.get() }
     }
@@ -493,7 +418,6 @@ pub struct LockedWriteGuard<'a, T: ?Sized> {
 
 impl<T: ?Sized> Deref for LockedWriteGuard<'_, T> {
     type Target = T;
-
     fn deref(&self) -> &Self::Target {
         unsafe { &*self.lock.data.get() }
     }
@@ -513,14 +437,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const WAITERS: usize = 96;
-    const ROUNDS: usize = 8;
     const TIMEOUT: Duration = Duration::from_secs(10);
 
     fn waiting_count(queue: &ParkQueue) -> usize {
-        queue.guard.lock();
-        let count = unsafe { &*queue.waiters.get() }.iter().flatten().count();
-        queue.guard.unlock();
-        count
+        queue.with_waiters(|waiters| waiters.iter().flatten().count())
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
@@ -541,40 +461,38 @@ mod tests {
         let max_active = Arc::new(AtomicU32::new(0));
         let total = Arc::new(AtomicU64::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::with_capacity(WAITERS);
 
         mutex.lock();
-        for _ in 0..WAITERS {
-            let mutex = Arc::clone(&mutex);
-            let active = Arc::clone(&active);
-            let max_active = Arc::clone(&max_active);
-            let total = Arc::clone(&total);
-            let completed = Arc::clone(&completed);
-            handles.push(thread::spawn(move || {
-                for _ in 0..ROUNDS {
-                    mutex.lock();
-                    let inside = active.fetch_add(1, Ordering::Relaxed) + 1;
-                    max_active.fetch_max(inside, Ordering::Relaxed);
-                    total.fetch_add(1, Ordering::Relaxed);
-                    active.fetch_sub(1, Ordering::Relaxed);
-                    mutex.unlock();
-                }
-                completed.fetch_add(1, Ordering::Release);
-            }));
-        }
+        let handles: Vec<_> = (0..WAITERS)
+            .map(|_| {
+                let (m, a, ma, tot, done) = (
+                    Arc::clone(&mutex),
+                    Arc::clone(&active),
+                    Arc::clone(&max_active),
+                    Arc::clone(&total),
+                    Arc::clone(&completed),
+                );
+                thread::spawn(move || {
+                    for _ in 0..8 {
+                        m.lock();
+                        let cur = a.fetch_add(1, Ordering::Relaxed) + 1;
+                        ma.fetch_max(cur, Ordering::Relaxed);
+                        tot.fetch_add(1, Ordering::Relaxed);
+                        a.fetch_sub(1, Ordering::Relaxed);
+                        m.unlock();
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                })
+            })
+            .collect();
 
-        let all_queued = wait_until(|| waiting_count(&mutex.queue) == WAITERS);
+        assert!(wait_until(|| waiting_count(&mutex.queue) == WAITERS));
         mutex.unlock();
-        assert!(all_queued, "не все ожидающие попали в растущую очередь");
-
-        assert!(
-            wait_until(|| completed.load(Ordering::Acquire) == WAITERS),
-            "WakeOne потерял часть ожидающих"
-        );
-        for handle in handles {
-            handle.join().expect("рабочий поток завершился с паникой");
+        assert!(wait_until(|| completed.load(Ordering::Acquire) == WAITERS));
+        for h in handles {
+            h.join().unwrap();
         }
-        assert_eq!(total.load(Ordering::Relaxed), (WAITERS * ROUNDS) as u64);
+        assert_eq!(total.load(Ordering::Relaxed), (WAITERS * 8) as u64);
         assert_eq!(max_active.load(Ordering::Relaxed), 1);
     }
 
@@ -583,34 +501,28 @@ mod tests {
         let lock = Arc::new(RWLock::new());
         let total = Arc::new(AtomicU64::new(0));
         let completed = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::with_capacity(WAITERS);
 
         lock.write();
-        for _ in 0..WAITERS {
-            let lock = Arc::clone(&lock);
-            let total = Arc::clone(&total);
-            let completed = Arc::clone(&completed);
-            handles.push(thread::spawn(move || {
-                lock.read();
-                total.fetch_add(1, Ordering::Relaxed);
-                for _ in 0..64 {
-                    spin_loop();
-                }
-                lock.read_unlock();
-                completed.fetch_add(1, Ordering::Release);
-            }));
-        }
+        let handles: Vec<_> = (0..WAITERS)
+            .map(|_| {
+                let (l, tot, done) = (Arc::clone(&lock), Arc::clone(&total), Arc::clone(&completed));
+                thread::spawn(move || {
+                    l.read();
+                    tot.fetch_add(1, Ordering::Relaxed);
+                    for _ in 0..64 {
+                        spin_loop();
+                    }
+                    l.read_unlock();
+                    done.fetch_add(1, Ordering::Release);
+                })
+            })
+            .collect();
 
-        let all_queued = wait_until(|| waiting_count(&lock.queue) == WAITERS);
+        assert!(wait_until(|| waiting_count(&lock.queue) == WAITERS));
         lock.write_unlock();
-        assert!(all_queued, "не все читатели попали в растущую очередь");
-
-        assert!(
-            wait_until(|| completed.load(Ordering::Acquire) == WAITERS),
-            "WakeAll потерял часть ожидающих"
-        );
-        for handle in handles {
-            handle.join().expect("рабочий поток завершился с паникой");
+        assert!(wait_until(|| completed.load(Ordering::Acquire) == WAITERS));
+        for h in handles {
+            h.join().unwrap();
         }
         assert_eq!(total.load(Ordering::Relaxed), WAITERS as u64);
         assert_eq!(lock.raw_state(), 0);

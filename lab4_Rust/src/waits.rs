@@ -73,80 +73,68 @@ impl ParkQueue {
         }
     }
 
+    fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Option<(u64, Thread)>>) -> R) -> R {
+        struct Guard<'a>(&'a SpinLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.unlock();
+            }
+        }
+        self.guard.lock();
+        let _guard = Guard(&self.guard);
+        // SAFETY: доступ к waiters защищён монопольным SpinLock на время вызова f.
+        f(unsafe { &mut *self.waiters.get() })
+    }
+
     pub fn push_current(&self) -> (usize, u64) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        let slot = if let Some(slot) = waiters.iter().position(Option::is_none) {
-            waiters[slot] = Some((id, thread::current()));
-            slot
-        } else {
+        self.with_waiters(|waiters| {
+            if let Some(slot) = waiters.iter().position(Option::is_none) {
+                waiters[slot] = Some((id, thread::current()));
+                return (slot, id);
+            }
             let slot = waiters.len();
             waiters.push(Some((id, thread::current())));
-            slot
-        };
-        self.guard.unlock();
-        (slot, id)
+            (slot, id)
+        })
     }
 
     pub fn remove(&self, slot: usize, id: u64) {
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        if let Some(entry) = waiters.get_mut(slot) {
-            if let Some((owner, _)) = entry {
-                if *owner == id {
+        self.with_waiters(|waiters| {
+            if let Some(entry @ Some(_)) = waiters.get_mut(slot) {
+                if entry.as_ref().is_some_and(|(owner, _)| *owner == id) {
                     *entry = None;
                 }
             }
-        }
-        self.guard.unlock();
+        });
     }
 
     pub fn len(&self) -> usize {
-        self.guard.lock();
-        let len = unsafe { (&*self.waiters.get()).iter().flatten().count() };
-        self.guard.unlock();
-        len
+        self.with_waiters(|waiters| waiters.iter().flatten().count())
     }
 
     pub fn wake_one(&self) {
-        let mut target = None;
-        let mut best_slot = usize::MAX;
-        let mut best_id = u64::MAX;
-
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        for (index, entry) in waiters.iter().enumerate() {
-            if let Some((id, _)) = entry {
-                if *id < best_id {
-                    best_id = *id;
-                    best_slot = index;
-                }
-            }
-        }
-        if best_slot != usize::MAX {
-            target = waiters[best_slot].take().map(|(_, thread)| thread);
-        }
-        self.guard.unlock();
-
+        let target = self.with_waiters(|waiters| {
+            let best = waiters
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| entry.as_ref().map(|(id, _)| (*id, slot)))
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, slot)| slot);
+            best.and_then(|slot| waiters[slot].take().map(|(_, thread)| thread))
+        });
         if let Some(thread) = target {
             thread.unpark();
         }
     }
 
     pub fn wake_all(&self) {
-        let mut targets = Vec::new();
-
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        for entry in waiters.iter_mut() {
-            if let Some((_, thread)) = entry.take() {
-                targets.push(thread);
-            }
-        }
-        self.guard.unlock();
-
+        let targets: Vec<_> = self.with_waiters(|waiters| {
+            waiters
+                .iter_mut()
+                .filter_map(|entry| entry.take().map(|(_, thread)| thread))
+                .collect()
+        });
         for thread in targets {
             thread.unpark();
         }
@@ -177,21 +165,12 @@ impl Mutex {
     }
 
     pub fn lock(&self) {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.try_lock() {
             return;
         }
 
         for _ in 0..SPIN_BEFORE_PARK {
-            if self.state.load(Ordering::Relaxed) == 0
-                && self
-                    .state
-                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
+            if self.state.load(Ordering::Relaxed) == 0 && self.try_lock() {
                 return;
             }
             spin_loop();

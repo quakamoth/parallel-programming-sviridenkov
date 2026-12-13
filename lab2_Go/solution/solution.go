@@ -11,23 +11,19 @@ const cacheLine = 64
 
 type SpinLock struct {
 	locked atomic.Bool
-	_      [cacheLine - 4]byte
+	_      [cacheLine - 1]byte
 }
 
 func (s *SpinLock) Lock() {
 	if !s.locked.Swap(true) {
 		return
 	}
-
-	backoff := uint32(1)
-	var rng uint32 = 0x9E3779B9
-	for {
+	for backoff := 1; ; {
 		for s.locked.Load() {
-			delay := backoff + xorshift32(&rng)%backoff
-			for i := uint32(0); i < delay; i++ {
+			for range backoff {
 				runtime.Gosched()
 			}
-			if backoff < 1024 {
+			if backoff < 64 {
 				backoff *= 2
 			}
 		}
@@ -40,15 +36,6 @@ func (s *SpinLock) Lock() {
 func (s *SpinLock) TryLock() bool { return !s.locked.Swap(true) }
 func (s *SpinLock) Unlock()       { s.locked.Store(false) }
 
-func xorshift32(state *uint32) uint32 {
-	x := *state
-	x ^= x << 13
-	x ^= x >> 17
-	x ^= x << 5
-	*state = x
-	return x
-}
-
 const spinBeforePark = 64
 
 type WaitQueue struct {
@@ -58,20 +45,17 @@ type WaitQueue struct {
 }
 
 func (q *WaitQueue) Push() (int, chan struct{}) {
+	parked := make(chan struct{}, 1)
 	q.guard.Lock()
+	defer q.guard.Unlock()
 	for i, ch := range q.slots {
 		if ch == nil {
-			parked := make(chan struct{}, 1)
 			q.slots[i] = parked
-			q.guard.Unlock()
 			return i, parked
 		}
 	}
-
-	parked := make(chan struct{}, 1)
 	slot := len(q.slots)
 	q.slots = append(q.slots, parked)
-	q.guard.Unlock()
 	return slot, parked
 }
 
@@ -89,17 +73,16 @@ func (q *WaitQueue) Remove(slot int, ch chan struct{}) {
 func (q *WaitQueue) Park(ch chan struct{}) { <-ch }
 
 func (q *WaitQueue) WakeOne() {
-	var target chan struct{}
 	q.guard.Lock()
-	for i := range q.slots {
-		if q.slots[i] != nil {
-			target = q.slots[i]
+	var target chan struct{}
+	for i, ch := range q.slots {
+		if ch != nil {
+			target = ch
 			q.slots[i] = nil
 			break
 		}
 	}
 	q.guard.Unlock()
-
 	if target != nil {
 		select {
 		case target <- struct{}{}:
@@ -113,7 +96,6 @@ func (q *WaitQueue) WakeAll() {
 	targets := q.slots
 	q.slots = nil
 	q.guard.Unlock()
-
 	for _, ch := range targets {
 		if ch != nil {
 			select {
@@ -125,9 +107,9 @@ func (q *WaitQueue) WakeAll() {
 }
 
 const (
-	mutexFree    uint32 = 0
-	mutexLocked  uint32 = 1
-	mutexWaiting uint32 = 2
+	mutexFree uint32 = iota
+	mutexLocked
+	mutexWaiting
 )
 
 type Mutex struct {
@@ -138,45 +120,30 @@ type Mutex struct {
 }
 
 func (m *Mutex) Lock() {
-	if m.state.CompareAndSwap(mutexFree, mutexLocked) {
+	if m.TryLock() {
 		return
 	}
-
-	for i := 0; i < spinBeforePark; i++ {
-		if m.state.Load() == mutexFree && m.state.CompareAndSwap(mutexFree, mutexLocked) {
+	for range spinBeforePark {
+		if m.state.Load() == mutexFree && m.TryLock() {
 			return
 		}
 		runtime.Gosched()
 	}
-
 	for {
 		slot, ch := m.queue.Push()
 		if m.state.Swap(mutexWaiting) == mutexFree {
 			m.queue.Remove(slot, ch)
 			return
 		}
-
 		m.parks.Add(1)
 		m.queue.Park(ch)
 		m.queue.Remove(slot, ch)
 	}
 }
 
-func (m *Mutex) TryLock() bool { return m.state.CompareAndSwap(mutexFree, mutexLocked) }
-
-func (m *Mutex) Unlock() {
-	if m.state.Swap(mutexFree) == mutexLocked {
-		return
-	}
-	m.queue.WakeOne()
-}
-
+func (m *Mutex) TryLock() bool   { return m.state.CompareAndSwap(mutexFree, mutexLocked) }
+func (m *Mutex) Unlock()         { if m.state.Swap(mutexFree) != mutexLocked { m.queue.WakeOne() } }
 func (m *Mutex) ParkCount() uint64 { return m.parks.Load() }
-
-func (m *Mutex) Guard() func() {
-	m.Lock()
-	return m.Unlock
-}
 
 const (
 	writerBit  uint32 = 0x80000000
@@ -194,37 +161,39 @@ func (r *RWLock) TryRLock() bool {
 		return false
 	}
 	for {
-		current := r.state.Load()
-		if current&writerBit != 0 || current&readerMask == readerMask {
+		cur := r.state.Load()
+		if cur&writerBit != 0 || cur&readerMask == readerMask {
 			return false
 		}
-		if r.state.CompareAndSwap(current, current+1) {
+		if r.state.CompareAndSwap(cur, cur+1) {
 			return true
 		}
 	}
 }
 
-func (r *RWLock) RLock() {
-	spins := 0
+func (r *RWLock) parkUntil(tryAcquire func() bool) {
 	for {
-		if r.TryRLock() {
-			return
-		}
-		if spins < spinBeforePark && r.state.Load()&writerBit == 0 {
-			spins++
-			runtime.Gosched()
-			continue
-		}
-
 		slot, ch := r.queue.Push()
-		if r.TryRLock() {
+		if tryAcquire() {
 			r.queue.Remove(slot, ch)
 			return
 		}
 		r.queue.Park(ch)
 		r.queue.Remove(slot, ch)
-		spins = 0
 	}
+}
+
+func (r *RWLock) RLock() {
+	for range spinBeforePark {
+		if r.TryRLock() {
+			return
+		}
+		if r.state.Load()&writerBit != 0 {
+			break
+		}
+		runtime.Gosched()
+	}
+	r.parkUntil(r.TryRLock)
 }
 
 func (r *RWLock) RUnlock() {
@@ -238,17 +207,8 @@ func (r *RWLock) TryLock() bool { return r.state.CompareAndSwap(0, writerBit) }
 
 func (r *RWLock) Lock() {
 	r.pendingWriters.Add(1)
-	for {
-		if r.TryLock() {
-			break
-		}
-		slot, ch := r.queue.Push()
-		if r.TryLock() {
-			r.queue.Remove(slot, ch)
-			break
-		}
-		r.queue.Park(ch)
-		r.queue.Remove(slot, ch)
+	if !r.TryLock() {
+		r.parkUntil(r.TryLock)
 	}
 	r.pendingWriters.Add(^uint32(0))
 }
@@ -306,45 +266,50 @@ type BenchResult struct {
 
 func raiseMax(target *atomic.Uint32, candidate uint32) {
 	for {
-		previous := target.Load()
-		if candidate <= previous || target.CompareAndSwap(previous, candidate) {
+		prev := target.Load()
+		if candidate <= prev || target.CompareAndSwap(prev, candidate) {
 			return
 		}
 	}
 }
 
 type locker interface {
+	TryLock() bool
 	Lock()
 	Unlock()
 }
 
-func measureMutex(lock locker, threads int, perThread uint64) MutexResult {
-	var value, inside atomic.Uint64
-	var maxInside atomic.Uint32
-
+func runWithLock(lock locker, threads int, perThread uint64, body func()) float64 {
 	start := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(threads)
-	for i := 0; i < threads; i++ {
+	for range threads {
 		go func() {
 			defer wg.Done()
-			for j := uint64(0); j < perThread; j++ {
+			for range perThread {
 				lock.Lock()
-				now := uint32(inside.Add(1))
-				raiseMax(&maxInside, now)
-				value.Add(1)
-				inside.Add(^uint64(0))
+				body()
 				lock.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
+	return time.Since(start).Seconds()
+}
 
+func measureMutex(lock locker, threads int, perThread uint64) MutexResult {
+	var value, inside atomic.Uint64
+	var maxInside atomic.Uint32
+	sec := runWithLock(lock, threads, perThread, func() {
+		raiseMax(&maxInside, uint32(inside.Add(1)))
+		value.Add(1)
+		inside.Add(^uint64(0))
+	})
 	return MutexResult{
 		Total:     value.Load(),
 		Expected:  uint64(threads) * perThread,
 		MaxInside: maxInside.Load(),
-		Seconds:   time.Since(start).Seconds(),
+		Seconds:   sec,
 	}
 }
 
@@ -361,33 +326,32 @@ func RunMutex(impl Impl, threads int, perThread uint64) MutexResult {
 
 func RunTrylock() TrylockResult {
 	result := TrylockResult{OK: true}
-	check := func(condition bool, name string) {
+	check := func(cond bool, name string) {
 		result.Checks++
-		if !condition && result.OK {
+		if !cond && result.OK {
 			result.OK = false
 			result.FailedAt = name
 		}
 	}
+	checkExclusive := func(lock locker, prefix string) {
+		check(lock.TryLock(), prefix+": свободный захватывается")
+		check(!lock.TryLock(), prefix+": повторный захват проваливается")
+		lock.Unlock()
+		check(lock.TryLock(), prefix+": после Unlock снова захватывается")
+		lock.Unlock()
+	}
 
 	var spin SpinLock
-	check(spin.TryLock(), "spin: свободный захватывается")
-	check(!spin.TryLock(), "spin: повторный захват проваливается")
-	spin.Unlock()
-	check(spin.TryLock(), "spin: после Unlock снова захватывается")
-	spin.Unlock()
+	checkExclusive(&spin, "spin")
 
 	var mutex Mutex
-	check(mutex.TryLock(), "mutex: свободный захватывается")
-	check(!mutex.TryLock(), "mutex: повторный захват проваливается")
-	mutex.Unlock()
-	check(mutex.TryLock(), "mutex: после Unlock снова захватывается")
-	mutex.Unlock()
-
+	checkExclusive(&mutex, "mutex")
 	func() {
-		defer mutex.Guard()()
-		check(!mutex.TryLock(), "guard: пока держим — TryLock проваливается")
+		mutex.Lock()
+		defer mutex.Unlock()
+		check(!mutex.TryLock(), "defer: пока держим — TryLock проваливается")
 	}()
-	check(mutex.TryLock(), "guard: освобождение обязано сработать")
+	check(mutex.TryLock(), "defer: освобождение обязано сработать")
 	mutex.Unlock()
 
 	var rw RWLock
@@ -402,7 +366,6 @@ func RunTrylock() TrylockResult {
 	check(rw.TryLock(), "rw: после Unlock писатель снова проходит")
 	rw.Unlock()
 	check(rw.RawState() == 0, "rw: после освобождения состояние свободно")
-
 	return result
 }
 
@@ -413,43 +376,40 @@ const readerWork = 64
 func RunRwlock(readers, writers int, perThread uint64) RwResult {
 	var lock RWLock
 	data := sharedData{a: 0, b: 1}
-
 	var reads, writes, violations atomic.Uint64
-	var activeReaders, activeWriters, maxReaders, maxWriters atomic.Uint32
+	var activeR, activeW, maxR, maxW atomic.Uint32
 
 	var wg sync.WaitGroup
 	wg.Add(readers + writers)
-
-	for i := 0; i < readers; i++ {
+	for range readers {
 		go func() {
 			defer wg.Done()
-			for j := uint64(0); j < perThread; j++ {
+			for range perThread {
 				lock.RLock()
-				raiseMax(&maxReaders, activeReaders.Add(1))
+				raiseMax(&maxR, activeR.Add(1))
 				if data.a+1 != data.b {
 					violations.Add(1)
 				}
 				reads.Add(1)
-				for k := 0; k < readerWork; k++ {
+				for range readerWork {
 					runtime.Gosched()
 				}
-				activeReaders.Add(^uint32(0))
+				activeR.Add(^uint32(0))
 				lock.RUnlock()
 			}
 		}()
 	}
-
-	for i := 0; i < writers; i++ {
+	for range writers {
 		go func() {
 			defer wg.Done()
-			for j := uint64(0); j < perThread; j++ {
+			for range perThread {
 				lock.Lock()
-				raiseMax(&maxWriters, activeWriters.Add(1))
+				raiseMax(&maxW, activeW.Add(1))
 				data.a++
 				runtime.Gosched()
 				data.b = data.a + 1
 				writes.Add(1)
-				activeWriters.Add(^uint32(0))
+				activeW.Add(^uint32(0))
 				lock.Unlock()
 			}
 		}()
@@ -460,20 +420,18 @@ func RunRwlock(readers, writers int, perThread uint64) RwResult {
 		Reads:          reads.Load(),
 		Writes:         writes.Load(),
 		ExpectedWrites: uint64(writers) * perThread,
-		MaxReaders:     maxReaders.Load(),
-		MaxWriters:     maxWriters.Load(),
+		MaxReaders:     maxR.Load(),
+		MaxWriters:     maxW.Load(),
 		Violations:     violations.Load(),
 	}
 }
 
 func RunRwParallel(readers int, holdUs uint64) RwParallelResult {
 	var lock RWLock
-	active := atomic.Uint32{}
-	maxActive := atomic.Uint32{}
-
+	var active, maxActive atomic.Uint32
 	var wg sync.WaitGroup
 	wg.Add(readers)
-	for i := 0; i < readers; i++ {
+	for range readers {
 		go func() {
 			defer wg.Done()
 			lock.RLock()
@@ -486,22 +444,19 @@ func RunRwParallel(readers int, holdUs uint64) RwParallelResult {
 		}()
 	}
 	wg.Wait()
-
 	return RwParallelResult{MaxConcurrentReaders: maxActive.Load()}
 }
 
 func RunRwNostarve(readers int, durationMs uint64) RwNoStarveResult {
 	var lock RWLock
 	data := sharedData{a: 0, b: 1}
-	stop := atomic.Bool{}
-	acquisitions := atomic.Uint64{}
-	maxWaitNs := atomic.Uint64{}
+	var stop atomic.Bool
+	var acquisitions, maxWaitNs atomic.Uint64
 
 	start := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(readers + 1)
-
-	for i := 0; i < readers; i++ {
+	for range readers {
 		go func() {
 			defer wg.Done()
 			for !stop.Load() {
@@ -513,7 +468,6 @@ func RunRwNostarve(readers int, durationMs uint64) RwNoStarveResult {
 			}
 		}()
 	}
-
 	go func() {
 		defer wg.Done()
 		for !stop.Load() {
@@ -521,8 +475,8 @@ func RunRwNostarve(readers int, durationMs uint64) RwNoStarveResult {
 			lock.Lock()
 			waited := uint64(time.Since(before).Nanoseconds())
 			for {
-				previous := maxWaitNs.Load()
-				if waited <= previous || maxWaitNs.CompareAndSwap(previous, waited) {
+				prev := maxWaitNs.Load()
+				if waited <= prev || maxWaitNs.CompareAndSwap(prev, waited) {
 					break
 				}
 			}
@@ -547,29 +501,13 @@ func RunRwNostarve(readers int, durationMs uint64) RwNoStarveResult {
 
 func measureBench(lock locker, threads int, perThread uint64) BenchResult {
 	var sink atomic.Uint64
-	start := time.Now()
-
-	var wg sync.WaitGroup
-	wg.Add(threads)
-	for i := 0; i < threads; i++ {
-		go func() {
-			defer wg.Done()
-			for j := uint64(0); j < perThread; j++ {
-				lock.Lock()
-				sink.Add(1)
-				lock.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-
-	seconds := time.Since(start).Seconds()
+	sec := runWithLock(lock, threads, perThread, func() { sink.Add(1) })
 	ops := uint64(threads) * perThread
 	perSec := 0.0
-	if seconds > 0 {
-		perSec = float64(ops) / seconds
+	if sec > 0 {
+		perSec = float64(ops) / sec
 	}
-	return BenchResult{Ops: ops, Seconds: seconds, OpsPerSec: perSec}
+	return BenchResult{Ops: ops, Seconds: sec, OpsPerSec: perSec}
 }
 
 func RunBench(impl Impl, threads int, perThread uint64) BenchResult {

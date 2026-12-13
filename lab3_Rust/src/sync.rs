@@ -28,56 +28,38 @@ impl SignalQueue {
         }
     }
 
+    fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Arc<Waiter>>) -> R) -> R {
+        self.guard.lock();
+        let res = f(unsafe { &mut *self.waiters.get() });
+        self.guard.unlock();
+        res
+    }
+
     fn push_current(&self) -> Arc<Waiter> {
         let waiter = Arc::new(Waiter {
             thread: thread::current(),
             generation: AtomicU32::new(0),
         });
-
-        self.guard.lock();
-        unsafe { (&mut *self.waiters.get()).push(Arc::clone(&waiter)) };
-        self.guard.unlock();
+        self.with_waiters(|w| w.push(Arc::clone(&waiter)));
         waiter
     }
 
     fn remove(&self, target: &Arc<Waiter>) {
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        waiters.retain(|waiter| !Arc::ptr_eq(waiter, target));
-        self.guard.unlock();
+        self.with_waiters(|w| w.retain(|x| !Arc::ptr_eq(x, target)));
     }
 
     fn wake_one(&self) {
-        let target = {
-            self.guard.lock();
-            let waiters = unsafe { &mut *self.waiters.get() };
-            let target = if waiters.is_empty() {
-                None
-            } else {
-                Some(waiters.remove(0))
-            };
-            self.guard.unlock();
-            target
-        };
-
-        if let Some(waiter) = target {
-            waiter.generation.fetch_add(1, Ordering::Release);
-            waiter.thread.unpark();
+        let target = self.with_waiters(|w| (!w.is_empty()).then(|| w.remove(0)));
+        if let Some(w) = target {
+            w.generation.fetch_add(1, Ordering::Release);
+            w.thread.unpark();
         }
     }
 
     fn wake_all(&self) {
-        let targets = {
-            self.guard.lock();
-            let waiters = unsafe { &mut *self.waiters.get() };
-            let targets = std::mem::take(waiters);
-            self.guard.unlock();
-            targets
-        };
-
-        for waiter in targets {
-            waiter.generation.fetch_add(1, Ordering::Release);
-            waiter.thread.unpark();
+        for w in self.with_waiters(std::mem::take) {
+            w.generation.fetch_add(1, Ordering::Release);
+            w.thread.unpark();
         }
     }
 }
@@ -98,15 +80,13 @@ impl CondVar {
     }
 
     pub fn wait(&self, guard: &mut MutexGuard<'_>) {
+        // Регистрируем ожидание до освобождения мьютекса, чтобы не потерять сигнал.
         let waiter = self.queue.push_current();
         self.waiters.fetch_add(1, Ordering::Relaxed);
-
         guard.unlock();
-
         while waiter.generation.load(Ordering::Acquire) == 0 {
             thread::park_timeout(PARK_SLICE);
         }
-
         self.queue.remove(&waiter);
         self.waiters.fetch_sub(1, Ordering::Relaxed);
         guard.relock();
@@ -177,7 +157,6 @@ impl Semaphore {
             if self.try_take() {
                 return;
             }
-
             let (slot, id) = self.queue.push_current();
             fence(Ordering::SeqCst);
             if self.try_take() {
@@ -186,7 +165,6 @@ impl Semaphore {
                 }
                 return;
             }
-
             thread::park();
             self.queue.remove(slot, id);
         }
@@ -235,9 +213,8 @@ impl Barrier {
 
     pub fn arrive_and_wait(&self) -> bool {
         self.guard.lock();
-        let generation = self.generation.load(Ordering::Acquire);
+        let gen_id = self.generation.load(Ordering::Acquire);
         let arrived = self.arrived.fetch_add(1, Ordering::AcqRel) + 1;
-
         if arrived == self.parties {
             self.arrived.store(0, Ordering::Relaxed);
             self.generation.fetch_add(1, Ordering::Release);
@@ -245,11 +222,9 @@ impl Barrier {
             self.guard.unlock();
             return true;
         }
-
         let (slot, id) = self.queue.push_current();
         self.guard.unlock();
-
-        while self.generation.load(Ordering::Acquire) == generation {
+        while self.generation.load(Ordering::Acquire) == gen_id {
             thread::park();
         }
         self.queue.remove(slot, id);
@@ -285,10 +260,7 @@ impl Latch {
             return;
         }
         let mut current = self.remaining.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return;
-            }
+        while current > 0 {
             let next = current.saturating_sub(n);
             match self.remaining.compare_exchange_weak(
                 current,
@@ -309,10 +281,7 @@ impl Latch {
 
     pub fn wait(&self) {
         let (slot, id) = self.queue.push_current();
-        loop {
-            if self.remaining.load(Ordering::Acquire) == 0 {
-                break;
-            }
+        while self.remaining.load(Ordering::Acquire) != 0 {
             thread::park();
             if self.remaining.load(Ordering::Acquire) != 0 {
                 self.premature.fetch_add(1, Ordering::Relaxed);

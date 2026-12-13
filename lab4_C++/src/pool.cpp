@@ -114,14 +114,13 @@ void ThreadPool::shutdown(bool wait_for_tasks) {
         dropped.clear();
         cv_.notify_all();
 
-        for (auto& thread : threads_) {
-            if (thread.joinable()) {
-                thread.join();
-            }
-        }
         {
-            std::lock_guard<std::mutex> guard(mutex_);
-            threads_.clear();
+            std::vector<std::jthread> workers;
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                workers.swap(threads_);
+            }
+            // Уничтожение jthread вне lock автоматически вызывает join().
         }
 
         abandon_pending();

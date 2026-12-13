@@ -13,7 +13,6 @@ find_package(Threads REQUIRED)
 
 # Логика решения живёт в библиотеке: её видят и harness, и тесты.
 add_library(pp_lab STATIC
-    src/solution.cpp
     src/counter.cpp
     src/litmus.cpp
     src/spsc.cpp

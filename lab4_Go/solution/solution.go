@@ -99,7 +99,7 @@ func (q *taskQueue) push(value task) {
 			capacity = 64
 		}
 		grown := make([]task, capacity)
-		for i := 0; i < q.size; i++ {
+		for i := range q.size {
 			grown[i] = q.items[(q.head+i)%len(q.items)]
 		}
 		q.items = grown
@@ -124,16 +124,15 @@ func (q *taskQueue) pop() (task, bool) {
 }
 
 func (q *taskQueue) drain() []task {
-	dropped := make([]task, 0, q.size)
-	for {
-		value, ok := q.pop()
-		if !ok {
-			break
-		}
-		dropped = append(dropped, value)
+	dropped := make([]task, q.size)
+	for i := range q.size {
+		idx := (q.head + i) % len(q.items)
+		dropped[i] = q.items[idx]
+		q.items[idx] = task{}
 	}
 	q.items = nil
 	q.head = 0
+	q.size = 0
 	return dropped
 }
 
@@ -168,7 +167,7 @@ func NewThreadPool(threads int) *ThreadPool {
 	p.ready = sync.NewCond(&p.mu)
 
 	p.workers.Add(threads)
-	for i := 0; i < threads; i++ {
+	for range threads {
 		go p.worker()
 	}
 	return p
@@ -242,11 +241,12 @@ func (p *ThreadPool) Shutdown() { p.stopPool(false) }
 func (p *ThreadPool) ShutdownNow() { p.stopPool(true) }
 
 func (p *ThreadPool) stopPool(now bool) {
+	defer p.cancel()
+
 	p.mu.Lock()
 	if p.stopped {
 		p.mu.Unlock()
 		p.workers.Wait()
-		p.cancel()
 		return
 	}
 	p.stopped = true
@@ -265,7 +265,6 @@ func (p *ThreadPool) stopPool(now bool) {
 	}
 
 	p.workers.Wait()
-	p.cancel()
 }
 
 func (p *ThreadPool) nextTask() (task, bool) {
@@ -351,7 +350,7 @@ func RunSum(threads int, tasks uint64) SumResult {
 	var counter atomic.Uint64
 	var accepted uint64
 
-	for i := uint64(0); i < tasks; i++ {
+	for range tasks {
 		if pool.Submit(context.Background(), func(context.Context) { counter.Add(1) }) {
 			accepted++
 		}
@@ -370,8 +369,8 @@ func RunFutures(threads int, tasks uint64) FuturesResult {
 	pool := NewThreadPool(threads)
 
 	futures := make([]*Future[uint64], 0, tasks)
-	for i := uint64(1); i <= tasks; i++ {
-		value := i
+	for i := range tasks {
+		value := i + 1
 		futures = append(futures, SubmitValue(context.Background(), pool,
 			func(context.Context) uint64 { return value }))
 	}
@@ -399,7 +398,7 @@ func RunShutdown(threads int, tasks, taskMS uint64, drain bool) ShutdownResult {
 	var completed atomic.Uint64
 	var accepted uint64
 
-	for i := uint64(0); i < tasks; i++ {
+	for range tasks {
 		if pool.Submit(context.Background(), func(ctx context.Context) {
 			for left := taskMS; left > 0; left-- {
 				if ctx.Err() != nil {
@@ -505,7 +504,7 @@ func RunBench(threads int, tasks uint64) (BenchResult, error) {
 	var accepted uint64
 
 	start := time.Now()
-	for i := uint64(0); i < tasks; i++ {
+	for range tasks {
 		if !pool.Submit(context.Background(), func(context.Context) { counter.Add(1) }) {
 			pool.ShutdownNow()
 			return BenchResult{}, fmt.Errorf("bench: пул отклонил задачу")

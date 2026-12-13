@@ -72,23 +72,26 @@ impl Shared {
         MutexGuard::new(&self.mutex)
     }
 
-    unsafe fn state(&self) -> &mut State {
-        unsafe { &mut *self.state.get() }
+    unsafe fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let _guard = self.lock();
+        // SAFETY: self.lock() держит наш Mutex на всё время обращения к State.
+        f(unsafe { &mut *self.state.get() })
     }
 
     fn submit_task(self: &Arc<Self>, task: Task) -> bool {
-        let should_wake = {
-            let guard = self.lock();
-            let state = unsafe { self.state() };
-            if state.stopping {
-                drop(guard);
-                return false;
-            }
-            let should_wake = state.waiting_workers > 0;
-            state.queue.push_back(task);
-            should_wake
+        let (accepted, should_wake) = unsafe {
+            self.with_state(|state| {
+                if state.stopping {
+                    return (false, false);
+                }
+                let wake = state.waiting_workers > 0;
+                state.queue.push_back(task);
+                (true, wake)
+            })
         };
-
+        if !accepted {
+            return false;
+        }
         if should_wake {
             self.waiters.wake_one();
         }
@@ -211,19 +214,18 @@ impl ThreadPool {
     }
 
     fn stop(&mut self, drain: bool) {
-        let dropped = {
-            let guard = self.shared.lock();
-            let state = unsafe { self.shared.state() };
-            let mut dropped = VecDeque::new();
-            if !state.stopping {
-                state.stopping = true;
-                if !drain {
-                    dropped = std::mem::take(&mut state.queue);
-                    self.shared.stop.request_stop();
+        let dropped = unsafe {
+            self.shared.with_state(|state| {
+                if state.stopping {
+                    return VecDeque::new();
                 }
-            }
-            drop(guard);
-            dropped
+                state.stopping = true;
+                if drain {
+                    return VecDeque::new();
+                }
+                self.shared.stop.request_stop();
+                std::mem::take(&mut state.queue)
+            })
         };
         drop(dropped);
 
@@ -246,7 +248,7 @@ fn worker_loop(shared: Arc<Shared>) {
         let task = {
             let mut guard = shared.lock();
             loop {
-                let state = unsafe { shared.state() };
+                let state = unsafe { &mut *shared.state.get() };
                 if let Some(task) = state.queue.pop_front() {
                     break Some(task);
                 }
@@ -260,7 +262,7 @@ fn worker_loop(shared: Arc<Shared>) {
                 thread::park();
                 shared.waiters.remove(slot, id);
                 guard.relock();
-                let state = unsafe { shared.state() };
+                let state = unsafe { &mut *shared.state.get() };
                 state.waiting_workers -= 1;
             }
         };

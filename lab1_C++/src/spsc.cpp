@@ -28,33 +28,32 @@ SpscResult run_spsc(size_t capacity, uint64_t items) {
 
     const auto start = std::chrono::steady_clock::now();
 
-    std::thread producer([&queue, items]() {
-        for (uint64_t i = 1; i <= items; ++i) {
-            while (!queue.try_push(i)) {
-                cpu_relax();
-            }
-        }
-    });
-
-    std::thread consumer([&queue, items, &popped, &sum, &ordered]() {
-        uint64_t expected = 1;
-        while (popped < items) {
-            uint64_t val = 0;
-            if (queue.try_pop(val)) {
-                popped++;
-                sum += val;
-                if (val != expected) {
-                    ordered = false;
+    {
+        std::jthread producer([&queue, items]() {
+            for (uint64_t i = 1; i <= items; ++i) {
+                while (!queue.try_push(i)) {
+                    cpu_relax();
                 }
-                expected++;
-            } else {
-                cpu_relax();
             }
-        }
-    });
+        });
 
-    producer.join();
-    consumer.join();
+        std::jthread consumer([&queue, items, &popped, &sum, &ordered]() {
+            uint64_t expected = 1;
+            while (popped < items) {
+                uint64_t val = 0;
+                if (queue.try_pop(val)) {
+                    popped++;
+                    sum += val;
+                    if (val != expected) {
+                        ordered = false;
+                    }
+                    expected++;
+                } else {
+                    cpu_relax();
+                }
+            }
+        });
+    }
 
     const auto end = std::chrono::steady_clock::now();
     const std::chrono::duration<double> diff = end - start;

@@ -133,6 +133,17 @@ fn spawn_tree(
     })
 }
 
+fn wait_until(mut ready: impl FnMut() -> bool, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !ready() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_micros(100));
+    }
+    true
+}
+
 pub fn run_nested(threads: usize, depth: u32) -> Result<NestedResult, String> {
     if depth > crate::pool::MAX_NESTED_DEPTH {
         return Err(format!(
@@ -158,13 +169,10 @@ pub fn run_nested(threads: usize, depth: u32) -> Result<NestedResult, String> {
         return Err("nested: пул отклонил корень дерева".into());
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while completed.load(Ordering::Relaxed) < expected
-        && failed.load(Ordering::Relaxed) == 0
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_micros(100));
-    }
+    let _ = wait_until(
+        || completed.load(Ordering::Relaxed) >= expected || failed.load(Ordering::Relaxed) != 0,
+        Duration::from_secs(30),
+    );
 
     pool.shutdown();
 
@@ -200,15 +208,14 @@ pub fn run_bench(threads: usize, tasks: u64) -> Result<BenchResult, String> {
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while counter.load(Ordering::Relaxed) < accepted && Instant::now() < deadline {
-        thread::sleep(Duration::from_micros(100));
-    }
-    let done = counter.load(Ordering::Relaxed);
-    if done != accepted {
+    if !wait_until(
+        || counter.load(Ordering::Relaxed) >= accepted,
+        Duration::from_secs(30),
+    ) {
         pool.shutdown_now();
         return Err("bench: задачи не завершились за отведённое время".into());
     }
+    let done = counter.load(Ordering::Relaxed);
 
     let seconds = start.elapsed().as_secs_f64();
     pool.shutdown();

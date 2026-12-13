@@ -18,17 +18,13 @@ impl SpinLock {
         if !self.locked.swap(true, Ordering::Acquire) {
             return;
         }
-
         let mut backoff = 1u32;
-        let mut rng = 0x9E37_79B9u32;
         loop {
             while self.locked.load(Ordering::Relaxed) {
-                spin_loop();
-                let jitter = xorshift32(&mut rng) % backoff;
-                for _ in 0..(backoff + jitter) {
+                for _ in 0..backoff {
                     spin_loop();
                 }
-                backoff = (backoff * 2).min(1024);
+                backoff = (backoff * 2).min(512);
             }
             if !self.locked.swap(true, Ordering::Acquire) {
                 return;
@@ -45,15 +41,6 @@ impl Default for SpinLock {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn xorshift32(state: &mut u32) -> u32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    x
 }
 
 pub struct ParkQueue {
@@ -73,86 +60,62 @@ impl ParkQueue {
         }
     }
 
+    fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Option<(u64, Thread)>>) -> R) -> R {
+        self.guard.lock();
+        let res = f(unsafe { &mut *self.waiters.get() });
+        self.guard.unlock();
+        res
+    }
+
     pub fn push_current(&self) -> (usize, u64) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        let mut slot = usize::MAX;
-        for (index, entry) in waiters.iter_mut().enumerate() {
-            if entry.is_none() {
-                *entry = Some((id, thread::current()));
-                slot = index;
-                break;
+        let slot = self.with_waiters(|waiters| {
+            if let Some(pos) = waiters.iter().position(Option::is_none) {
+                waiters[pos] = Some((id, thread::current()));
+                pos
+            } else {
+                let pos = waiters.len();
+                waiters.push(Some((id, thread::current())));
+                pos
             }
-        }
-        if slot == usize::MAX {
-            slot = waiters.len();
-            waiters.push(Some((id, thread::current())));
-        }
-        self.guard.unlock();
+        });
         (slot, id)
     }
 
     pub fn remove(&self, slot: usize, id: u64) -> bool {
-        let mut removed = false;
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        if let Some(entry) = waiters.get_mut(slot) {
-            if let Some((owner, _)) = entry {
-                if *owner == id {
-                    *entry = None;
-                    removed = true;
-                }
+        self.with_waiters(|waiters| {
+            if let Some(entry) = waiters.get_mut(slot)
+                && entry.as_ref().is_some_and(|(owner, _)| *owner == id)
+            {
+                *entry = None;
+                return true;
             }
-        }
-        self.guard.unlock();
-        removed
+            false
+        })
     }
 
     pub fn has_waiters(&self) -> bool {
-        self.guard.lock();
-        let present = unsafe { (&*self.waiters.get()).iter().any(Option::is_some) };
-        self.guard.unlock();
-        present
+        self.with_waiters(|waiters| waiters.iter().any(Option::is_some))
     }
 
     pub fn wake_one(&self) {
-        let mut target = None;
-        let mut best_slot = usize::MAX;
-        let mut best_id = u64::MAX;
-
-        self.guard.lock();
-        let waiters = unsafe { &mut *self.waiters.get() };
-        for (index, entry) in waiters.iter().enumerate() {
-            if let Some((id, _)) = entry {
-                if *id < best_id {
-                    best_id = *id;
-                    best_slot = index;
-                }
-            }
-        }
-        if best_slot != usize::MAX {
-            target = waiters[best_slot].take().map(|(_, thread)| thread);
-        }
-        self.guard.unlock();
-
-        if let Some(thread) = target {
-            thread.unpark();
+        let target = self.with_waiters(|waiters| {
+            let best = waiters
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| e.as_ref().map(|(id, _)| (*id, idx)))
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, idx)| idx);
+            best.and_then(|idx| waiters[idx].take().map(|(_, t)| t))
+        });
+        if let Some(t) = target {
+            t.unpark();
         }
     }
 
     pub fn wake_all(&self) {
-        let targets = {
-            self.guard.lock();
-            let waiters = unsafe { &mut *self.waiters.get() };
-            let targets = std::mem::take(waiters);
-            self.guard.unlock();
-            targets
-        };
-
-        for (_, thread) in targets.into_iter().flatten() {
-            thread.unpark();
+        for (_, t) in self.with_waiters(std::mem::take).into_iter().flatten() {
+            t.unpark();
         }
     }
 }
@@ -181,33 +144,21 @@ impl Mutex {
     }
 
     pub fn lock(&self) {
-        if self
-            .state
-            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
+        if self.try_lock() {
             return;
         }
-
         for _ in 0..SPIN_BEFORE_PARK {
-            if self.state.load(Ordering::Relaxed) == 0
-                && self
-                    .state
-                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
+            if self.state.load(Ordering::Relaxed) == 0 && self.try_lock() {
                 return;
             }
             spin_loop();
         }
-
         loop {
             let (slot, id) = self.queue.push_current();
             if self.state.swap(2, Ordering::SeqCst) == 0 {
                 self.queue.remove(slot, id);
                 return;
             }
-
             self.park_count.fetch_add(1, Ordering::Relaxed);
             thread::park();
             self.queue.remove(slot, id);
@@ -221,11 +172,9 @@ impl Mutex {
     }
 
     pub fn unlock(&self) {
-        let previous = self.state.swap(0, Ordering::SeqCst);
-        if previous == 1 {
-            return;
+        if self.state.swap(0, Ordering::SeqCst) != 1 {
+            self.queue.wake_one();
         }
-        self.queue.wake_one();
     }
 
     pub fn park_count(&self) -> u64 {

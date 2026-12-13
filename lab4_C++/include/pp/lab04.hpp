@@ -189,7 +189,7 @@ private:
     bool accepting_{true};
     bool stopping_{false};
     std::size_t waiting_workers_{0};
-    std::vector<std::thread> threads_;
+    std::vector<std::jthread> threads_;
     std::atomic<uint64_t> rejected_{0};
     std::stop_source cancel_;
     std::once_flag shutdown_once_;
