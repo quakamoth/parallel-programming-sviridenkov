@@ -100,7 +100,7 @@ pub struct Executor {
 
 impl Executor {
     pub fn new(threads: usize) -> Self {
-        assert!(threads > 0, "executor needs at least 1 thread");
+        assert!(threads > 0, "исполнителю нужен хотя бы один поток");
         let queue = Arc::new(TaskQueue {
             state: Mutex::new(QueueState {
                 items: VecDeque::new(),

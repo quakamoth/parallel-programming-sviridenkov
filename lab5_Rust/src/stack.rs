@@ -139,8 +139,11 @@ impl TreiberStack {
         self.drain_with(Self::pop)
     }
 
+    /// # Safety
+    /// Контракт вызова совпадает с `pop_naive`: без конкурентных читателей и
+    /// переиспользования памяти.
     pub unsafe fn drain_sum_naive(&self) -> u64 {
-        // SAFETY: контракт вызова совпадает с pop_naive — без конкурентных читателей.
+        // SAFETY: вызывающий гарантирует контракт `pop_naive` (нет конкурентных читателей).
         self.drain_with(|s| unsafe { s.pop_naive() })
     }
 }

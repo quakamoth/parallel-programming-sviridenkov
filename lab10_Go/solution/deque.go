@@ -52,12 +52,12 @@ type WorkStealingDeque struct {
 
 func NewWorkStealingDeque(initialCapacity uint64) *WorkStealingDeque {
 	if initialCapacity == 0 {
-		panic("deque capacity must be positive")
+		panic("ёмкость дека должна быть больше нуля")
 	}
 	capacity := uint64(1)
 	for capacity < initialCapacity {
 		if capacity > ^uint64(0)>>1 {
-			panic("deque capacity overflow")
+			panic("переполнение ёмкости дека")
 		}
 		capacity *= 2
 	}
@@ -85,7 +85,7 @@ func (d *WorkStealingDeque) grow(bottom, need uint64) {
 	newCap := oldCap
 	for newCap <= size || newCap-size < need {
 		if newCap > ^uint64(0)>>1 {
-			panic("deque capacity overflow")
+			panic("переполнение ёмкости дека")
 		}
 		newCap *= 2
 	}

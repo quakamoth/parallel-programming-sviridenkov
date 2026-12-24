@@ -168,7 +168,7 @@ impl SharedQueue {
 }
 
 pub fn fib_seq(n: u32) -> u64 {
-    assert!(n <= 93, "fib(n) overflows u64 for n > 93");
+    assert!(n <= 93, "fib(n) переполняет u64 при n > 93");
     if n == 0 {
         return 0;
     }
@@ -180,7 +180,7 @@ pub fn fib_seq(n: u32) -> u64 {
 }
 
 pub fn fib_task_count(n: u32) -> u64 {
-    assert!(n <= 93, "fib(n) overflows u64 for n > 93");
+    assert!(n <= 93, "fib(n) переполняет u64 при n > 93");
     let (mut a, mut b) = (1u64, 1u64);
     for _ in (SEQUENTIAL_THRESHOLD + 1)..=n {
         (a, b) = (b, 1 + a + b);

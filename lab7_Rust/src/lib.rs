@@ -287,8 +287,8 @@ pub fn parallel_map(
     if total != n {
         return Err("расписание потеряло или повторило элементы".into());
     }
-    let min_items = *items.iter().min().expect("threads > 0");
-    let max_items = *items.iter().max().expect("threads > 0");
+    let min_items = *items.iter().min().expect("число потоков должно быть > 0");
+    let max_items = *items.iter().max().expect("число потоков должно быть > 0");
 
     Ok(RunResult {
         values,

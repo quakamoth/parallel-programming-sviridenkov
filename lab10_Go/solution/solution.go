@@ -91,7 +91,7 @@ func (q *SharedQueue) Pop() (uint32, bool) {
 
 func FibSeq(n uint32) uint64 {
 	if n > 93 {
-		panic("fib(n) overflows uint64 for n > 93")
+		panic("fib(n) переполняет uint64 при n > 93")
 	}
 	var a, b uint64 = 0, 1
 	for range n {
@@ -102,7 +102,7 @@ func FibSeq(n uint32) uint64 {
 
 func FibTaskCount(n uint32) uint64 {
 	if n > 93 {
-		panic("fib(n) overflows uint64 for n > 93")
+		panic("fib(n) переполняет uint64 при n > 93")
 	}
 	var a, b uint64 = 1, 1
 	for i := n; i > SequentialThreshold; i-- {

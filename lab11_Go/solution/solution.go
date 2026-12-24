@@ -12,8 +12,8 @@ import (
 const MaxThreads = 256
 
 var (
-	ErrPromiseAlreadySatisfied = errors.New("promise already satisfied")
-	ErrEmptyPromiseError       = errors.New("empty promise error")
+	ErrPromiseAlreadySatisfied = errors.New("promise уже завершён")
+	ErrEmptyPromiseError       = errors.New("пустая ошибка promise")
 )
 
 type sharedState[T any] struct {

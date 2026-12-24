@@ -62,10 +62,10 @@ unsafe impl Sync for WorkStealingDeque {}
 
 impl WorkStealingDeque {
     pub fn new(initial_capacity: usize) -> Self {
-        assert!(initial_capacity > 0, "deque capacity must be positive");
+        assert!(initial_capacity > 0, "ёмкость дека должна быть больше нуля");
         let cap = initial_capacity
             .checked_next_power_of_two()
-            .expect("deque capacity overflow");
+            .expect("переполнение ёмкости дека");
         let ring = Box::into_raw(Box::new(Ring::new(cap)));
         Self {
             top: CacheLine(AtomicUsize::new(0)),
@@ -85,7 +85,7 @@ impl WorkStealingDeque {
         // которые по контракту не имеют конкурентного доступа к `rings`.
         let rings = unsafe { &mut *self.rings.0.get() };
         // SAFETY: `rings` инициализируется одним валидным `Box::into_raw(Ring)` и не пустеет до `Drop`.
-        let old_ring = unsafe { &**rings.last().expect("deque always has at least one ring") };
+        let old_ring = unsafe { &**rings.last().expect("в деке всегда есть хотя бы одно кольцо") };
         let old_cap = old_ring.mask + 1;
 
         self.growing.0.store(true, Ordering::SeqCst);
@@ -99,11 +99,11 @@ impl WorkStealingDeque {
             return;
         }
 
-        let needed_cap = size.checked_add(need).expect("deque capacity overflow");
+        let needed_cap = size.checked_add(need).expect("переполнение ёмкости дека");
         let new_cap = needed_cap
             .max(old_cap.saturating_mul(2))
             .checked_next_power_of_two()
-            .expect("deque capacity overflow");
+            .expect("переполнение ёмкости дека");
         let new_ring = Box::new(Ring::new(new_cap));
         let mut i = top;
         while i != bottom {
@@ -247,14 +247,16 @@ impl WorkStealingDeque {
     /// # Safety
     /// Вызывать без конкурентного `grow`.
     pub unsafe fn growth_count(&self) -> usize {
-        // SAFETY: вызывающий гарантирует отсутствие конкурентного `grow`.
+        // SAFETY: `rings` меняется только в owner-методе `grow` или при эксклюзивном `&mut self` в `Drop`;
+        // при отсутствии конкурентного `grow` чтение `len()` не создаёт гонки данных.
         unsafe { (*self.rings.0.get()).len() - 1 }
     }
 
     /// # Safety
     /// Вызывать без конкурентного `grow`.
     pub unsafe fn retained_buffers(&self) -> usize {
-        // SAFETY: вызывающий гарантирует отсутствие конкурентного `grow`.
+        // SAFETY: `rings` меняется только в owner-методе `grow` или при эксклюзивном `&mut self` в `Drop`;
+        // при отсутствии конкурентного `grow` чтение `len()` не создаёт гонки данных.
         unsafe { (*self.rings.0.get()).len() }
     }
 

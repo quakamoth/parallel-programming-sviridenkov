@@ -31,17 +31,17 @@ var _ [cacheLineSize - unsafe.Sizeof(doubleSlot{})]byte
 
 func alignedSlots[T any](count int) []T {
 	if count < 0 {
-		panic("solution: negative slot count")
+		panic("solution: отрицательное число слотов")
 	}
 	if count == 0 {
 		return nil
 	}
 	size := unsafe.Sizeof(*new(T))
 	if size != cacheLineSize {
-		panic("solution: slot size must equal one cache line")
+		panic("solution: размер слота должен совпадать с размером кэш-линии")
 	}
 	if count > math.MaxInt/cacheLineSize-1 {
-		panic("solution: slot count overflow")
+		panic("solution: переполнение числа слотов")
 	}
 	raw := make([]byte, (count+1)*cacheLineSize)
 	address := uintptr(unsafe.Pointer(&raw[0]))

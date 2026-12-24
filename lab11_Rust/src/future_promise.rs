@@ -15,8 +15,8 @@ pub enum FutureError {
 impl fmt::Display for FutureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FutureError::AlreadySatisfied => f.write_str("promise already satisfied"),
-            FutureError::BrokenPromise => f.write_str("broken promise"),
+            FutureError::AlreadySatisfied => f.write_str("promise уже завершён"),
+            FutureError::BrokenPromise => f.write_str("promise уничтожен без значения"),
             FutureError::Failed(msg) => f.write_str(msg),
         }
     }
@@ -109,7 +109,7 @@ impl<T: Clone> SharedFuture<T> {
         guard
             .result
             .as_ref()
-            .expect("result is Some after wait loop")
+            .expect("результат заполнен после цикла ожидания")
             .clone()
     }
 }

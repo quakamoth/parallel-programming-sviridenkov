@@ -37,8 +37,10 @@ inline int run_all() {
         try {
             test.body();
             std::printf("[ OK ] %s\n", test.name);
+            std::fflush(stdout);
         } catch (const std::exception& exc) {
             std::printf("[FAIL] %s\n       %s\n", test.name, exc.what());
+            std::fflush(stdout);
             ++failed;
         }
     }
@@ -46,7 +48,7 @@ inline int run_all() {
     return failed == 0 ? 0 : 1;
 }
 
-}
+}  // namespace mini
 
 #define MINI_CONCAT_(a, b) a##b
 #define MINI_CONCAT(a, b) MINI_CONCAT_(a, b)

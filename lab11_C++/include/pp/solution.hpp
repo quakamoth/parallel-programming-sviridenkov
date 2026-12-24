@@ -207,7 +207,7 @@ public:
         requires (!std::is_void_v<U>)
     void set_value(U value) {
         if (!try_set_value(std::move(value))) {
-            throw PromiseAlreadySatisfiedError("promise already satisfied");
+            throw PromiseAlreadySatisfiedError("promise уже завершён");
         }
     }
 
@@ -215,7 +215,7 @@ public:
         requires (std::is_void_v<U>)
     void set_value() {
         if (!try_set_value()) {
-            throw PromiseAlreadySatisfiedError("promise already satisfied");
+            throw PromiseAlreadySatisfiedError("promise уже завершён");
         }
     }
 
@@ -227,7 +227,7 @@ public:
 
     void set_exception(std::exception_ptr error) {
         if (!try_set_exception(std::move(error))) {
-            throw PromiseAlreadySatisfiedError("promise already satisfied");
+            throw PromiseAlreadySatisfiedError("promise уже завершён");
         }
     }
 
@@ -263,7 +263,7 @@ private:
     void abandon() noexcept {
         if (!satisfied_ && state_) {
             try {
-                try_set_exception(std::make_exception_ptr(BrokenPromiseError("broken promise")));
+                try_set_exception(std::make_exception_ptr(BrokenPromiseError("promise уничтожен без значения")));
             } catch (...) {
             }
         }
@@ -353,7 +353,7 @@ public:
 
         T await_resume() {
             if (!handle) {
-                throw std::logic_error("empty task");
+                throw std::logic_error("пустая задача");
             }
             if (handle.promise().error) {
                 std::rethrow_exception(handle.promise().error);
@@ -369,7 +369,7 @@ public:
 
     T sync_wait() {
         if (!handle_) {
-            throw std::logic_error("empty task");
+            throw std::logic_error("пустая задача");
         }
         if (!handle_.done()) {
             handle_.resume();

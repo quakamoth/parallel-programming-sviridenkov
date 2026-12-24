@@ -48,7 +48,7 @@ inline int run_all() {
     return failed == 0 ? 0 : 1;
 }
 
-}
+}  // namespace mini
 
 #define MINI_CONCAT_(a, b) a##b
 #define MINI_CONCAT(a, b) MINI_CONCAT_(a, b)

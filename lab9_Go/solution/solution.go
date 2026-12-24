@@ -245,7 +245,7 @@ func GenerateDataset(n int, dataset Dataset, seed uint64) []uint64 {
 		case DatasetFewUnique:
 			data[i] = nextXorShift64(&state) % 8
 		default:
-			panic("unknown dataset")
+			panic("неизвестный набор данных")
 		}
 	}
 	return data

@@ -1,13 +1,10 @@
-// Микрофреймворк для unit-тестов: ноль внешних зависимостей, работает всюду,
-// где есть компилятор C++20. При желании его можно заменить на doctest,
-// Catch2 или GoogleTest — тесты запускаются через CTest, и важен только
-// код возврата.
 #pragma once
 
 #include <cstdio>
 #include <exception>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mini {
@@ -40,8 +37,10 @@ inline int run_all() {
         try {
             test.body();
             std::printf("[ OK ] %s\n", test.name);
+            std::fflush(stdout);
         } catch (const std::exception& exc) {
             std::printf("[FAIL] %s\n       %s\n", test.name, exc.what());
+            std::fflush(stdout);
             ++failed;
         }
     }
