@@ -123,11 +123,17 @@ public:
         CoroutineExecutor* executor{nullptr};
 
         bool await_ready() const {
+            if (!state) {
+                throw BrokenPromiseError("empty future");
+            }
             std::lock_guard lock(state->mutex);
             return state->ready;
         }
 
         bool await_suspend(std::coroutine_handle<> handle) const {
+            if (!state) {
+                throw BrokenPromiseError("empty future");
+            }
             std::lock_guard lock(state->mutex);
             if (state->ready) {
                 return false;
@@ -137,6 +143,9 @@ public:
         }
 
         T await_resume() const {
+            if (!state) {
+                throw BrokenPromiseError("empty future");
+            }
             std::lock_guard lock(state->mutex);
             if (state->error) {
                 std::rethrow_exception(state->error);
@@ -253,7 +262,10 @@ private:
 
     void abandon() noexcept {
         if (!satisfied_ && state_) {
-            try_set_exception(std::make_exception_ptr(BrokenPromiseError("broken promise")));
+            try {
+                try_set_exception(std::make_exception_ptr(BrokenPromiseError("broken promise")));
+            } catch (...) {
+            }
         }
     }
 
@@ -340,6 +352,9 @@ public:
         }
 
         T await_resume() {
+            if (!handle) {
+                throw std::logic_error("empty task");
+            }
             if (handle.promise().error) {
                 std::rethrow_exception(handle.promise().error);
             }

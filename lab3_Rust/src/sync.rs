@@ -1,16 +1,13 @@
 use std::cell::UnsafeCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::thread::{self, Thread};
-use std::time::Duration;
 
 use crate::locks::{MutexGuard, ParkQueue, SpinLock};
 
-const PARK_SLICE: Duration = Duration::from_millis(1);
-
 struct Waiter {
     thread: Thread,
-    generation: AtomicU32,
+    notified: AtomicBool,
 }
 
 struct SignalQueue {
@@ -47,27 +44,23 @@ impl SignalQueue {
     fn push_current(&self) -> Arc<Waiter> {
         let waiter = Arc::new(Waiter {
             thread: thread::current(),
-            generation: AtomicU32::new(0),
+            notified: AtomicBool::new(false),
         });
         self.with_waiters(|w| w.push(Arc::clone(&waiter)));
         waiter
     }
 
-    fn remove(&self, target: &Arc<Waiter>) {
-        self.with_waiters(|w| w.retain(|x| !Arc::ptr_eq(x, target)));
-    }
-
     fn wake_one(&self) {
         let target = self.with_waiters(|w| (!w.is_empty()).then(|| w.remove(0)));
         if let Some(w) = target {
-            w.generation.fetch_add(1, Ordering::Release);
+            w.notified.store(true, Ordering::Release);
             w.thread.unpark();
         }
     }
 
     fn wake_all(&self) {
         for w in self.with_waiters(std::mem::take) {
-            w.generation.fetch_add(1, Ordering::Release);
+            w.notified.store(true, Ordering::Release);
             w.thread.unpark();
         }
     }
@@ -93,10 +86,9 @@ impl CondVar {
         let waiter = self.queue.push_current();
         self.waiters.fetch_add(1, Ordering::Relaxed);
         guard.unlock();
-        while waiter.generation.load(Ordering::Acquire) == 0 {
-            thread::park_timeout(PARK_SLICE);
+        while !waiter.notified.load(Ordering::Acquire) {
+            thread::park();
         }
-        self.queue.remove(&waiter);
         self.waiters.fetch_sub(1, Ordering::Relaxed);
         guard.relock();
     }
@@ -223,7 +215,7 @@ impl Barrier {
     pub fn arrive_and_wait(&self) -> bool {
         self.guard.lock();
         let gen_id = self.generation.load(Ordering::Acquire);
-        let arrived = self.arrived.fetch_add(1, Ordering::AcqRel) + 1;
+        let arrived = self.arrived.load(Ordering::Relaxed) + 1;
         if arrived == self.parties {
             self.arrived.store(0, Ordering::Relaxed);
             self.generation.fetch_add(1, Ordering::Release);
@@ -231,6 +223,7 @@ impl Barrier {
             self.guard.unlock();
             return true;
         }
+        self.arrived.store(arrived, Ordering::Relaxed);
         let (slot, id) = self.queue.push_current();
         self.guard.unlock();
         while self.generation.load(Ordering::Acquire) == gen_id {
@@ -289,6 +282,9 @@ impl Latch {
     }
 
     pub fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let (slot, id) = self.queue.push_current();
         while self.remaining.load(Ordering::Acquire) != 0 {
             thread::park();

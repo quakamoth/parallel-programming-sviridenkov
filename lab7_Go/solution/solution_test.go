@@ -69,19 +69,17 @@ func checkRun(t *testing.T, n, threads int, schedule Schedule, skew bool) {
 	if result.Seconds < 0 {
 		t.Fatalf("%s: отрицательное время", context)
 	}
-	if result.MinItems != result.Items[0] || result.MaxItems != result.Items[0] {
-		var minItems, maxItems uint64
-		for id, count := range result.Items {
-			if id == 0 || count < minItems {
-				minItems = count
-			}
-			if count > maxItems {
-				maxItems = count
-			}
+	var minItems, maxItems uint64
+	for id, count := range result.Items {
+		if id == 0 || count < minItems {
+			minItems = count
 		}
-		if result.MinItems != minItems || result.MaxItems != maxItems {
-			t.Fatalf("%s: неверные min/max", context)
+		if count > maxItems {
+			maxItems = count
 		}
+	}
+	if result.MinItems != minItems || result.MaxItems != maxItems {
+		t.Fatalf("%s: неверные min/max", context)
 	}
 	if n == 0 && (result.MinItems != 0 || result.MaxItems != 0 || result.Seconds != 0) {
 		t.Fatalf("%s: пустой вход должен дать нулевые статистику и время", context)
@@ -219,7 +217,10 @@ func TestRepeatedRunsAndMedianAreReproducible(t *testing.T) {
 	if err != nil || measured.Seconds <= 0 {
 		t.Fatalf("MeasureMedian: %+v, %v", measured, err)
 	}
-	expected, _ := ReferenceChecksum(10_000, true)
+	expected, err := ReferenceChecksum(10_000, true)
+	if err != nil {
+		t.Fatalf("ReferenceChecksum: %v", err)
+	}
 	if measured.Checksum != expected {
 		t.Fatalf("MeasureMedian checksum=%d expected=%d", measured.Checksum, expected)
 	}

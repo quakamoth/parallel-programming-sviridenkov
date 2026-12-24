@@ -144,6 +144,7 @@ fn sample_sort(data: &mut [u64], threads: usize) -> Result<(), String> {
         return Ok(());
     }
     let count = threads.min(data.len());
+    let sample_count = count.checked_mul(count).ok_or("too many threads for PSRS")?;
     let (base, rem) = (data.len() / count, data.len() % count);
     let mut offsets = Vec::with_capacity(count + 1);
     offsets.push(0);
@@ -153,7 +154,6 @@ fn sample_sort(data: &mut [u64], threads: usize) -> Result<(), String> {
 
     parallel_ranges_mut(data, &offsets, |_, blk| blk.sort_unstable());
 
-    let sample_count = count.checked_mul(count).ok_or("too many threads for PSRS")?;
     let mut samples = Vec::with_capacity(sample_count);
     for b in 0..count {
         let len = offsets[b + 1] - offsets[b];

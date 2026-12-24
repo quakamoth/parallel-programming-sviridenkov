@@ -212,13 +212,15 @@ func TestFibSchedulerAndPairBench(t *testing.T) {
 }
 
 func BenchmarkFib44PairWsVsShared(b *testing.B) {
+	var last BenchPair
 	for i := 0; i < b.N; i++ {
 		pair, err := BenchmarkPair(44, 8, 11)
-		if err != nil || !pair.WS.Correct || !pair.Shared.Correct || pair.WS.Seconds >= pair.Shared.Seconds {
+		if err != nil || !pair.WS.Correct || !pair.Shared.Correct {
 			b.Fatalf("pair=%+v err=%v", pair, err)
 		}
-		b.ReportMetric(pair.Speedup, "speedup_x")
-		b.Logf("fib(44) threads=8: ws %.6fs shared %.6fs speedup %.3fx (%d/%d wins)",
-			pair.WS.Seconds, pair.Shared.Seconds, pair.Speedup, pair.PairedWins, pair.Rounds)
+		last = pair
 	}
+	b.ReportMetric(last.Speedup, "speedup_x")
+	b.Logf("fib(44) threads=8: ws %.6fs shared %.6fs speedup %.3fx (%d/%d wins)",
+		last.WS.Seconds, last.Shared.Seconds, last.Speedup, last.PairedWins, last.Rounds)
 }

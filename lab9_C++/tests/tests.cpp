@@ -57,8 +57,6 @@ void verify_sort(std::vector<std::uint64_t> input, pp::Algorithm algorithm,
         throw std::logic_error(std::string(context) +
                                ": сортировка или контрольные суммы неверны");
     }
-    CHECK(report.sorted);
-    CHECK(report.checksum_ok);
     CHECK_EQ(report.expected.sum, expected.sum);
     CHECK_EQ(report.expected.xor_value, expected.xor_value);
     CHECK_EQ(report.actual.sum, expected.sum);

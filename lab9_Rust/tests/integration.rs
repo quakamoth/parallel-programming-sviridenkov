@@ -257,7 +257,7 @@ fn harness_json_and_error_protocol() {
     let info = assert_success_json(harness(&["info"]));
     assert_eq!(
         info,
-        r#"{"lab":9,"language":"Rust","algorithms":["merge","sample","sequential"]}"#
+        r#"{"lab":9,"language":"rust","algorithms":["merge","sample","sequential"]}"#
     );
 
     for algorithm in ["merge", "sample", "sequential"] {

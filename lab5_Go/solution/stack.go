@@ -1,7 +1,6 @@
 package solution
 
 import (
-	"runtime"
 	"sync/atomic"
 )
 
@@ -75,13 +74,7 @@ func (s *Stack) Push(value uint64) {
 	}
 }
 
-func (s *Stack) Pop() (uint64, bool) { return s.popGuarded(nil) }
-
-func (s *Stack) PopGuardedWithHook(hook func(head, next *Node)) (uint64, bool) {
-	return s.popGuarded(hook)
-}
-
-func (s *Stack) popGuarded(hook func(head, next *Node)) (uint64, bool) {
+func (s *Stack) popWithHook(naive bool, hook func(head, next *Node)) (uint64, bool) {
 	for {
 		head := s.head.Load()
 		if head == nil {
@@ -94,38 +87,29 @@ func (s *Stack) popGuarded(hook func(head, next *Node)) (uint64, bool) {
 		}
 		if s.head.CompareAndSwap(head, next) {
 			value := head.Value()
-			head.clear()
-			runtime.KeepAlive(head)
-			s.freed.Add(1)
-			return value, true
-		}
-	}
-}
-
-func (s *Stack) PopNaive() (uint64, bool) { return s.PopNaiveWithHook(nil) }
-
-func (s *Stack) PopNaiveWithHook(hook func(head, next *Node)) (uint64, bool) {
-	for {
-		head := s.head.Load()
-		if head == nil {
-			return 0, false
-		}
-
-		next := head.next.Load()
-		if hook != nil {
-			hook(head, next)
-		}
-		if s.head.CompareAndSwap(head, next) {
-			value := head.Value()
-			runtime.KeepAlive(head)
-			if s.pool != nil {
+			if naive && s.pool != nil {
 				s.pool.Release(head)
 			} else {
+				if !naive {
+					head.clear()
+				}
 				s.freed.Add(1)
 			}
 			return value, true
 		}
 	}
+}
+
+func (s *Stack) Pop() (uint64, bool) { return s.popWithHook(false, nil) }
+
+func (s *Stack) PopGuardedWithHook(hook func(head, next *Node)) (uint64, bool) {
+	return s.popWithHook(false, hook)
+}
+
+func (s *Stack) PopNaive() (uint64, bool) { return s.popWithHook(true, nil) }
+
+func (s *Stack) PopNaiveWithHook(hook func(head, next *Node)) (uint64, bool) {
+	return s.popWithHook(true, hook)
 }
 
 func (s *Stack) IsEmpty() bool { return s.head.Load() == nil }

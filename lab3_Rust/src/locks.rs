@@ -116,10 +116,6 @@ impl ParkQueue {
         })
     }
 
-    pub fn has_waiters(&self) -> bool {
-        self.with_waiters(|waiters| waiters.iter().any(Option::is_some))
-    }
-
     pub fn wake_one(&self) {
         let target = self.with_waiters(|waiters| {
             let best = waiters

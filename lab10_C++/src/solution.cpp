@@ -372,8 +372,7 @@ StealResult<T> WorkStealingDeque<T>::steal() {
 
     Ring* ring = active_.load(std::memory_order_acquire);
 #if defined(__SANITIZE_THREAD__)
-    std::size_t top = top_.load(std::memory_order_seq_cst);
-    top_.fetch_add(0, std::memory_order_seq_cst);
+    std::size_t top = top_.fetch_add(0, std::memory_order_seq_cst);
     const std::size_t bottom = bottom_.load(std::memory_order_seq_cst);
 #else
     std::size_t top = top_.load(std::memory_order_acquire);
@@ -381,7 +380,6 @@ StealResult<T> WorkStealingDeque<T>::steal() {
     const std::size_t bottom = bottom_.load(std::memory_order_acquire);
 #endif
     if (top >= bottom) {
-        empty_steals_.fetch_add(1, std::memory_order_relaxed);
         return {StealStatus::Empty, std::nullopt};
     }
 
@@ -392,19 +390,12 @@ StealResult<T> WorkStealingDeque<T>::steal() {
         return {StealStatus::Abort, std::nullopt};
     }
     steals_.fetch_add(1, std::memory_order_relaxed);
-    return {StealStatus::Success, std::move(task)};
+    return {StealStatus::Success, task};
 }
 
 template <typename T>
 bool WorkStealingDeque<T>::empty() const {
     return top_.load(std::memory_order_acquire) >= bottom_.load(std::memory_order_acquire);
-}
-
-template <typename T>
-std::size_t WorkStealingDeque<T>::size() const {
-    const auto top = top_.load(std::memory_order_acquire);
-    const auto bottom = bottom_.load(std::memory_order_acquire);
-    return bottom >= top ? bottom - top : 0;
 }
 
 template <typename T>
@@ -531,10 +522,12 @@ StealCheck check_steal(std::size_t thieves, std::size_t items) {
     threads.clear();
 
     const std::uint64_t cnt = items;
-    const std::uint64_t exp_sum = cnt * (cnt + 1) / 2;
+    const std::uint64_t exp_sum = (cnt % 2 == 0) ? (cnt / 2) * (cnt + 1) : ((cnt + 1) / 2) * cnt;
     std::uint64_t exp_xor = 0;
-    for (std::size_t id = 1; id <= items; ++id) {
-        exp_xor ^= id;
+    switch (cnt & 3) {
+        case 0: exp_xor = cnt; break;
+        case 1: exp_xor = 1; break;
+        case 2: exp_xor = cnt + 1; break;
     }
 
     const std::size_t p = pushed.load(std::memory_order_relaxed);
@@ -559,7 +552,7 @@ FibBench bench_fib(std::uint32_t n, std::size_t threads, SchedulerMode mode) {
         return {warm.tasks, 0.0, 0.0, false, warm.steals, threads, mode};
     }
 
-    std::pair<double, FibResult> samples[5];
+    std::array<std::pair<double, FibResult>, 5> samples;
     for (auto& sample : samples) {
         const auto t0 = std::chrono::steady_clock::now();
         sample.second = run_fib(n, threads, mode);

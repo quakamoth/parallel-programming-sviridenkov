@@ -9,10 +9,7 @@ import (
 	"time"
 )
 
-const (
-	MinChunk  = 256
-	CacheLine = 64
-)
+const MinChunk = 256
 
 const (
 	golden uint64 = 0x9E3779B97F4A7C15

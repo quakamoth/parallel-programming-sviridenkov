@@ -489,10 +489,20 @@ func CheckChannel(cap int, items uint64, senders, receivers int) (ChannelCheck, 
 		xr ^= a.xr
 	}
 	total := uint64(senders) * items
-	var expSum, expXor uint64
-	for v := uint64(1); v <= total; v++ {
-		expSum += v
-		expXor ^= v
+	var expSum uint64
+	if total%2 == 0 {
+		expSum = (total / 2) * (total + 1)
+	} else {
+		expSum = ((total + 1) / 2) * total
+	}
+	var expXor uint64
+	switch total & 3 {
+	case 0:
+		expXor = total
+	case 1:
+		expXor = 1
+	case 2:
+		expXor = total + 1
 	}
 
 	refused := !ch.TrySend(999) && !ch.Send(999)

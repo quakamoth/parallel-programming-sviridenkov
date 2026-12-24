@@ -42,25 +42,16 @@ QueueResult run_queue_impl(std::size_t producers, std::size_t consumers,
     std::vector<WorkerStats> prod_stats(producers);
     std::vector<WorkerStats> cons_stats(consumers);
     alignas(kCacheLineSize) std::atomic<std::size_t> active_producers{producers};
-    alignas(kCacheLineSize) std::atomic<std::uint64_t> consumed{0};
-
     std::vector<std::jthread> producer_threads;
     std::vector<std::jthread> consumer_threads;
     producer_threads.reserve(producers);
     consumer_threads.reserve(consumers);
     for (std::size_t producer = 0; producer < producers; ++producer) {
-        producer_threads.emplace_back([&, producer, items](std::stop_token stop) {
+        producer_threads.emplace_back([&, producer, items] {
             auto& stats = prod_stats[producer];
             for (std::uint64_t index = 0; index < items; ++index) {
-                if (stop.stop_requested()) {
-                    break;
-                }
                 const auto value = static_cast<std::uint64_t>(producer) * items + index + 1;
                 while (!queue.try_push(value)) {
-                    if (stop.stop_requested()) {
-                        active_producers.fetch_sub(1, std::memory_order_release);
-                        return;
-                    }
                     ++stats.retries;
                     std::this_thread::yield();
                 }
@@ -72,30 +63,25 @@ QueueResult run_queue_impl(std::size_t producers, std::size_t consumers,
     }
 
     for (std::size_t consumer = 0; consumer < consumers; ++consumer) {
-        consumer_threads.emplace_back([&, consumer](std::stop_token stop) {
+        consumer_threads.emplace_back([&, consumer] {
             auto& stats = cons_stats[consumer];
             for (;;) {
-                if (stop.stop_requested() ||
-                    consumed.load(std::memory_order_relaxed) == total) {
-                    return;
-                }
                 std::uint64_t value = 0;
                 if (queue.try_pop(value)) {
                     stats.sum += value;
                     ++stats.count;
-                    consumed.fetch_add(1, std::memory_order_relaxed);
-                } else if (active_producers.load(std::memory_order_acquire) == 0) {
+                    continue;
+                }
+                if (active_producers.load(std::memory_order_acquire) == 0) {
                     if (queue.try_pop(value)) {
                         stats.sum += value;
                         ++stats.count;
-                        consumed.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        return;
+                        continue;
                     }
-                } else {
-                    ++stats.retries;
-                    std::this_thread::yield();
+                    return;
                 }
+                ++stats.retries;
+                std::this_thread::yield();
             }
         });
     }
@@ -125,7 +111,8 @@ QueueResult run_queue_impl(std::size_t producers, std::size_t consumers,
     const WorkerStats prod = sum_stats(prod_stats);
     const WorkerStats cons = sum_stats(cons_stats);
 
-    if (prod.count != total || cons.count != total) {
+    if (prod.count != total || cons.count != total ||
+        prod.sum != cons.sum || remaining_sum != 0) {
         throw std::logic_error("очередь потеряла или продублировала элементы");
     }
 

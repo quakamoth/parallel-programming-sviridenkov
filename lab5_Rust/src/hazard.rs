@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 
 pub struct Node {
     pub next: AtomicPtr<Node>,
-    pub value: u64,
+    pub value: AtomicU64,
 }
 
 impl Node {
     fn into_raw(value: u64) -> *mut Node {
         Box::into_raw(Box::new(Node {
             next: AtomicPtr::new(ptr::null_mut()),
-            value,
+            value: AtomicU64::new(value),
         }))
     }
 }
@@ -36,7 +36,6 @@ impl PoolFree {
 pub struct NodePool {
     free: Mutex<PoolFree>,
     allocated: AtomicU64,
-    recycled: AtomicU64,
     freed: AtomicU64,
 }
 
@@ -53,7 +52,6 @@ impl NodePool {
                 set: HashSet::new(),
             }),
             allocated: AtomicU64::new(0),
-            recycled: AtomicU64::new(0),
             freed: AtomicU64::new(0),
         }
     }
@@ -70,13 +68,12 @@ impl NodePool {
 
         match recycled {
             Some(node) => {
-                // SAFETY: узел взят из `free` и гарантированно не используется другими потоками
-                // (или переиспользуется в демонстрационном naive-режиме).
+                // SAFETY: узел взят из `free`; его поля атомарны, а в guarded-режиме он недоступен другим потокам
+                // (в naive-режиме переиспользование намеренно демонстрирует ABA без UB на чтении/записи `value`).
                 unsafe {
-                    (*node).value = value;
+                    (*node).value.store(value, Ordering::Relaxed);
                     (*node).next.store(ptr::null_mut(), Ordering::Relaxed);
                 }
-                self.recycled.fetch_add(1, Ordering::Relaxed);
                 node
             }
             None => {
@@ -101,10 +98,6 @@ impl NodePool {
 
     pub fn allocated(&self) -> u64 {
         self.allocated.load(Ordering::Relaxed)
-    }
-
-    pub fn recycled(&self) -> u64 {
-        self.recycled.load(Ordering::Relaxed)
     }
 
     pub fn freed(&self) -> u64 {
@@ -179,7 +172,7 @@ impl Registry {
         for (index, slot) in self.slots.iter().enumerate() {
             if slot
                 .used
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
                 slot.hazard.store(ptr::null_mut(), Ordering::Relaxed);
@@ -190,7 +183,7 @@ impl Registry {
     }
 
     fn release_slot(&self, slot: usize) {
-        self.slots[slot].hazard.store(ptr::null_mut(), Ordering::SeqCst);
+        self.slots[slot].hazard.store(ptr::null_mut(), Ordering::Release);
         self.slots[slot].used.store(false, Ordering::Release);
     }
 
@@ -202,11 +195,14 @@ impl Registry {
     }
 
     fn protected_set(&self) -> Vec<*mut Node> {
-        self.slots
+        let mut protected: Vec<*mut Node> = self
+            .slots
             .iter()
             .map(|slot| slot.hazard.load(Ordering::SeqCst))
             .filter(|node| !node.is_null())
-            .collect()
+            .collect();
+        protected.sort_unstable();
+        protected
     }
 
     /// # Safety
@@ -225,7 +221,7 @@ impl Registry {
         let protected = self.protected_set();
         let mut released = 0usize;
         for candidate in batch {
-            if protected.contains(&candidate) {
+            if protected.binary_search(&candidate).is_ok() {
                 deferred.push(candidate);
             } else {
                 // SAFETY: `candidate` уже извлечён из стека и отсутствует среди активных hazard-указателей.

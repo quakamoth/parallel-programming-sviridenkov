@@ -190,6 +190,7 @@ type fibScheduler struct {
 	startup      bool
 	startupReady paddedU64
 	startupDone  atomic.Bool
+	_            [63]byte
 	pending      paddedU64
 }
 
@@ -443,10 +444,20 @@ func CheckSteal(thieves, items uint64) (StealCheck, error) {
 	done.Store(true)
 	wg.Wait()
 
-	expSum := items * (items + 1) / 2
+	var expSum uint64
+	if items%2 == 0 {
+		expSum = (items / 2) * (items + 1)
+	} else {
+		expSum = ((items + 1) / 2) * items
+	}
 	var expXor uint64
-	for id := uint64(1); id <= items; id++ {
-		expXor ^= id
+	switch items & 3 {
+	case 0:
+		expXor = items
+	case 1:
+		expXor = 1
+	case 2:
+		expXor = items + 1
 	}
 	p, c, u, d := pushed.Load(), completed.Load(), unique.Load(), dupes.Load()
 	s, x := sum.Load(), xr.Load()

@@ -1,3 +1,4 @@
+use crate::{lock_unpoison, wait_unpoison};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -71,7 +72,7 @@ impl<T> Promise<T> {
 
     fn finish(&mut self, outcome: Result<T, FutureError>) -> Result<(), FutureError> {
         let wakers = {
-            let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_unpoison(&self.shared.inner);
             self.done = true;
             if guard.result.is_some() {
                 return Err(FutureError::AlreadySatisfied);
@@ -97,18 +98,13 @@ impl<T> Drop for Promise<T> {
 
 impl<T: Clone> SharedFuture<T> {
     pub fn is_ready(&self) -> bool {
-        self.shared
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .result
-            .is_some()
+        lock_unpoison(&self.shared.inner).result.is_some()
     }
 
     pub fn get(&self) -> Result<T, FutureError> {
-        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&self.shared.inner);
         while guard.result.is_none() {
-            guard = self.shared.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            guard = wait_unpoison(&self.shared.cv, guard);
         }
         guard
             .result
@@ -122,7 +118,7 @@ impl<T: Clone> Future for SharedFuture<T> {
     type Output = Result<T, FutureError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&self.shared.inner);
         if let Some(ref res) = guard.result {
             return Poll::Ready(res.clone());
         }

@@ -266,7 +266,7 @@ func consumeUntilDone(queue queue64, stats *consumerStats, total uint64,
 	}
 }
 
-func runQueue(queue queue64, producers, consumers, items uint64) (QueueResult, error) {
+func runQueue(queue queue64, producers, consumers, items uint64, waitForBackpressure bool) (QueueResult, error) {
 	total, err := validateWorkload(producers, consumers, items)
 	if err != nil {
 		return QueueResult{}, err
@@ -327,7 +327,7 @@ func runQueue(queue queue64, producers, consumers, items uint64) (QueueResult, e
 
 	producersReady.Wait()
 	startProducers.Store(true)
-	if total > queue.Capacity() {
+	if waitForBackpressure && total > queue.Capacity() {
 		for !backpressureSeen.Load() {
 			runtime.Gosched()
 		}
@@ -394,7 +394,7 @@ func RunQueue(producers, consumers, items, requestedCapacity uint64) (QueueResul
 	if err != nil {
 		return QueueResult{}, err
 	}
-	return runQueue(queue, producers, consumers, items)
+	return runQueue(queue, producers, consumers, items, true)
 }
 
 func RunStress(producers, consumers, items uint64) (QueueResult, error) {
@@ -500,7 +500,7 @@ func RunBench(algorithm string, producers, consumers, items, requestedCapacity u
 	if err != nil {
 		return BenchResult{}, err
 	}
-	result, err := runQueue(queue, producers, consumers, items)
+	result, err := runQueue(queue, producers, consumers, items, false)
 	if err != nil {
 		return BenchResult{}, err
 	}

@@ -119,8 +119,8 @@ func TestFloatReduceNaiveAndKahanFullMatrix(t *testing.T) {
 			if threads == 1 && naive != sequential {
 				t.Fatalf("n=%d: naive one-thread=%g, sequential=%g", n, naive, sequential)
 			}
-			if error := math.Abs(kahan - exact); error > 2.0 {
-				t.Fatalf("n=%d threads=%d: Kahan error %g", n, threads, error)
+			if absErr := math.Abs(kahan - exact); absErr > 2.0 {
+				t.Fatalf("n=%d threads=%d: Kahan error %g", n, threads, absErr)
 			}
 		}
 	}

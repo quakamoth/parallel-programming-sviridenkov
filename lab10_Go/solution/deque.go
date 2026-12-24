@@ -40,11 +40,12 @@ type WorkStealingDeque struct {
 	bottom        paddedU64
 	readers       paddedU64
 	growing       atomic.Bool
+	_             [63]byte
 	active        atomic.Pointer[ring]
+	_             [56]byte
 	attempts      paddedU64
-	steals        atomic.Uint64
-	emptySteals   atomic.Uint64
-	abortedSteals atomic.Uint64
+	steals        paddedU64
+	abortedSteals paddedU64
 	// Удерживаем старые буферы до конца жизни дека, чтобы вор при Steal не читал освобождённое.
 	rings []*ring
 }
@@ -53,11 +54,14 @@ func NewWorkStealingDeque(initialCapacity uint64) *WorkStealingDeque {
 	if initialCapacity == 0 {
 		panic("deque capacity must be positive")
 	}
-	cap := uint64(1)
-	for cap < initialCapacity {
-		cap *= 2
+	capacity := uint64(1)
+	for capacity < initialCapacity {
+		if capacity > ^uint64(0)>>1 {
+			panic("deque capacity overflow")
+		}
+		capacity *= 2
 	}
-	first := newRing(cap)
+	first := newRing(capacity)
 	d := &WorkStealingDeque{rings: []*ring{first}}
 	d.active.Store(first)
 	return d
@@ -80,6 +84,9 @@ func (d *WorkStealingDeque) grow(bottom, need uint64) {
 
 	newCap := oldCap
 	for newCap <= size || newCap-size < need {
+		if newCap > ^uint64(0)>>1 {
+			panic("deque capacity overflow")
+		}
 		newCap *= 2
 	}
 	newRing := newRing(newCap)
@@ -93,7 +100,9 @@ func (d *WorkStealingDeque) grow(bottom, need uint64) {
 
 func (d *WorkStealingDeque) ensureRing(bottom, top, need uint64) *ring {
 	cur := d.active.Load()
-	if bottom-top+need > cur.mask+1 {
+	size := bottom - top
+	capacity := cur.mask + 1
+	if size > capacity || capacity-size < need {
 		d.grow(bottom, need)
 		cur = d.active.Load()
 	}
@@ -156,7 +165,6 @@ func (d *WorkStealingDeque) Steal() StealResult {
 	t := d.top.Load()
 	b := d.bottom.Load()
 	if t >= b {
-		d.emptySteals.Add(1)
 		return StealResult{Status: StealEmpty}
 	}
 	val := cur.slots[t&cur.mask].Load()
@@ -177,6 +185,5 @@ func (d *WorkStealingDeque) Capacity() uint64        { return d.active.Load().ma
 func (d *WorkStealingDeque) GrowthCount() uint64     { return uint64(len(d.rings) - 1) }
 func (d *WorkStealingDeque) RetainedBuffers() uint64 { return uint64(len(d.rings)) }
 func (d *WorkStealingDeque) SuccessfulSteals() uint64 { return d.steals.Load() }
-func (d *WorkStealingDeque) EmptySteals() uint64      { return d.emptySteals.Load() }
 func (d *WorkStealingDeque) AbortedSteals() uint64    { return d.abortedSteals.Load() }
 func (d *WorkStealingDeque) StealAttempts() uint64    { return d.attempts.Load() }

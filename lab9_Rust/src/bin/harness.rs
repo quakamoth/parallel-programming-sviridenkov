@@ -16,7 +16,9 @@ fn usage() {
 
 fn parse<T: FromStr>(text: &str, what: &str) -> Result<T, String> {
     text.parse::<T>()
-        .map_err(|_| format!("аргумент {what}: ожидалось целое число, получено {text:?}"))
+        .ok()
+        .filter(|_| !text.starts_with('+'))
+        .ok_or_else(|| format!("аргумент {what}: ожидалось целое число, получено {text:?}"))
 }
 
 fn need(args: &[String], lo: usize, hi: usize, u: &str) -> Result<(), String> {
@@ -47,7 +49,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match cmd {
         "info" => {
             need(rest, 0, 0, "info")?;
-            println!(r#"{{"lab":9,"language":"Rust","algorithms":["merge","sample","sequential"]}}"#);
+            println!(r#"{{"lab":9,"language":"rust","algorithms":["merge","sample","sequential"]}}"#);
         }
         "sort" => {
             need(rest, 3, 4, "sort <n> <threads> <seed> [алгоритм]")?;

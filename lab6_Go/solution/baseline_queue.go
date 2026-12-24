@@ -62,7 +62,7 @@ func NewBoundedChannelQueue(requested uint64) (*BoundedChannelQueue, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkCapacityAllocation(capacity, cacheLineSize); err != nil {
+	if err := checkCapacityAllocation(capacity, 8); err != nil {
 		return nil, err
 	}
 	return &BoundedChannelQueue{

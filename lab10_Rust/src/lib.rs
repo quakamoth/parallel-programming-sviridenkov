@@ -472,8 +472,18 @@ pub fn check_steal(thieves: usize, items: usize) -> Result<StealCheck, String> {
         done.store(true, Ordering::Release);
     });
 
-    let exp_sum = (items as u64) * (items as u64 + 1) / 2;
-    let exp_xor = (1..=items as u64).fold(0u64, |a, b| a ^ b);
+    let cnt = items as u64;
+    let exp_sum = if cnt % 2 == 0 {
+        (cnt / 2).wrapping_mul(cnt.wrapping_add(1))
+    } else {
+        (cnt.wrapping_add(1) / 2).wrapping_mul(cnt)
+    };
+    let exp_xor = match cnt & 3 {
+        0 => cnt,
+        1 => 1,
+        2 => cnt.wrapping_add(1),
+        _ => 0,
+    };
     let (p, c, u, d) = (
         pushed.load(Ordering::Relaxed),
         completed.load(Ordering::Relaxed),

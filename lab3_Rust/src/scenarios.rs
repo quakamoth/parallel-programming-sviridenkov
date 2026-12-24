@@ -129,7 +129,7 @@ pub fn run_barrier(threads: usize, rounds: u64) -> BarrierResult {
                     }
                     let expected = threads as u64 * (round + 1);
                     if arrivals.load(Ordering::Relaxed) < expected
-                        || barrier.generation() != (round + 1) as u32
+                        || (barrier.generation().wrapping_sub((round + 1) as u32) as i32) < 0
                     {
                         violations.fetch_add(1, Ordering::Relaxed);
                     }

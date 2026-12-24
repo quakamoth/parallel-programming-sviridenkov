@@ -65,10 +65,7 @@ pub struct BoundedMpmcQueue {
     cells: Box<[Cell]>,
 }
 
-// SAFETY: очередь хранит `u64` (Copy + Send), а доступ к `Cell::value`
-// строго упорядочен протоколом `sequence` (Acquire/Release) и CAS на `enqueue`/`dequeue`.
-unsafe impl Send for BoundedMpmcQueue {}
-// SAFETY: протокол Выюкова гарантирует, что в каждый момент к конкретному `Cell::value`
+// SAFETY: протокол Вьюкова гарантирует, что в каждый момент к конкретному `Cell::value`
 // обращается ровно один поток (либо производитель после CAS `enqueue`, либо потребитель после CAS `dequeue`).
 unsafe impl Sync for BoundedMpmcQueue {}
 
@@ -99,27 +96,24 @@ impl BoundedMpmcQueue {
             let sequence = cell.sequence.load(Ordering::Acquire);
             match sequence_difference(sequence, position) {
                 0 => {
-                    if self
-                        .enqueue
-                        .0
-                        .compare_exchange_weak(
-                            position,
-                            position.wrapping_add(1),
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                    {
-                        // SAFETY: CAS на `enqueue` закрепил позицию `position` эксклюзивно за этим потоком,
-                        // а Acquire-чтение `sequence == position` синхронизировалось с завершением предыдущего чтения.
-                        unsafe {
-                            *cell.value.get() = value;
+                    match self.enqueue.0.compare_exchange_weak(
+                        position,
+                        position.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: CAS на `enqueue` закрепил позицию `position` эксклюзивно за этим потоком,
+                            // а Acquire-чтение `sequence == position` синхронизировалось с завершением предыдущего чтения.
+                            unsafe {
+                                *cell.value.get() = value;
+                            }
+                            cell.sequence
+                                .store(position.wrapping_add(1), Ordering::Release);
+                            return true;
                         }
-                        cell.sequence
-                            .store(position.wrapping_add(1), Ordering::Release);
-                        return true;
+                        Err(actual) => position = actual,
                     }
-                    position = self.enqueue.0.load(Ordering::Relaxed);
                 }
                 difference if difference < 0 => return false,
                 _ => position = self.enqueue.0.load(Ordering::Relaxed),
@@ -138,29 +132,26 @@ impl BoundedMpmcQueue {
             let sequence = cell.sequence.load(Ordering::Acquire);
             match sequence_difference(sequence, position.wrapping_add(1)) {
                 0 => {
-                    if self
-                        .dequeue
-                        .0
-                        .compare_exchange_weak(
-                            position,
-                            position.wrapping_add(1),
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                    {
-                        // SAFETY: CAS на `dequeue` закрепил позицию `position` за этим потоком,
-                        // а Acquire-чтение `sequence == position + 1` гарантирует видимость записи производителя.
-                        unsafe {
-                            *value = *cell.value.get();
+                    match self.dequeue.0.compare_exchange_weak(
+                        position,
+                        position.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: CAS на `dequeue` закрепил позицию `position` за этим потоком,
+                            // а Acquire-чтение `sequence == position + 1` гарантирует видимость записи производителя.
+                            unsafe {
+                                *value = *cell.value.get();
+                            }
+                            cell.sequence.store(
+                                position.wrapping_add(self.mask).wrapping_add(1),
+                                Ordering::Release,
+                            );
+                            return true;
                         }
-                        cell.sequence.store(
-                            position.wrapping_add(self.mask).wrapping_add(1),
-                            Ordering::Release,
-                        );
-                        return true;
+                        Err(actual) => position = actual,
                     }
-                    position = self.dequeue.0.load(Ordering::Relaxed);
                 }
                 difference if difference < 0 => return false,
                 _ => position = self.dequeue.0.load(Ordering::Relaxed),

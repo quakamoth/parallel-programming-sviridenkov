@@ -215,7 +215,7 @@ TEST("measure_median проверяет воспроизводимость и в
     CHECK(rejected);
 }
 
-TEST("dynamic на skew не медленнее static более чем на 10%") {
+TEST("dynamic на skew минимум на 10% быстрее static") {
 #if defined(PP_SKIP_TIMING_TESTS)
     std::puts("[ SKIP ] dynamic/static: опциональный тест времени отключён или TSan");
 #else

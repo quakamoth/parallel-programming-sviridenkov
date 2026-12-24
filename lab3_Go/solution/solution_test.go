@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func waitUntil(name string, condition func() bool) bool {
+func waitUntil(condition func() bool) bool {
 	deadline := time.Now().Add(5 * time.Second)
 	for !condition() {
 		if time.Now().After(deadline) {
@@ -50,7 +50,10 @@ func TestCondVarSpuriousNotificationKeepsWaiting(t *testing.T) {
 	cond := NewCondVar()
 	var ready atomic.Bool
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		cond.NotifyAll()
 		cond.NotifyAll()
 
@@ -64,6 +67,7 @@ func TestCondVarSpuriousNotificationKeepsWaiting(t *testing.T) {
 	cond.WaitUntil(mutex, ready.Load)
 	got := ready.Load()
 	mutex.Unlock()
+	wg.Wait()
 
 	if !got {
 		t.Fatal("ожидание вернулось до выполнения предиката")
@@ -89,7 +93,7 @@ func TestCondVarNotifyOneWakesEveryoneInGo(t *testing.T) {
 		}()
 	}
 
-	registered := waitUntil("condvar waiters", func() bool { return cond.Waiters() == waiters })
+	registered := waitUntil(func() bool { return cond.Waiters() == waiters })
 
 	mutex.Lock()
 	cond.NotifyOne()
@@ -127,7 +131,7 @@ func TestCondVarNotifyAllWakesMoreThan64Waiters(t *testing.T) {
 		}()
 	}
 
-	registered := waitUntil("condvar waiters", func() bool { return cond.Waiters() == waiters })
+	registered := waitUntil(func() bool { return cond.Waiters() == waiters })
 	mutex.Lock()
 	cond.NotifyAll()
 	mutex.Unlock()
@@ -158,7 +162,7 @@ func TestMutexRegistersAndWakesMoreThan64Waiters(t *testing.T) {
 		}()
 	}
 
-	registered := waitUntil("mutex waiters", func() bool { return mutex.parks.Load() == waiters })
+	registered := waitUntil(func() bool { return mutex.parks.Load() == waiters })
 	mutex.Unlock()
 	wg.Wait()
 

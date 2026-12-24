@@ -16,6 +16,11 @@ impl SpinLock {
         }
     }
 
+    pub fn guard(&self) -> SpinGuard<'_> {
+        self.lock();
+        SpinGuard(self)
+    }
+
     pub fn lock(&self) {
         if !self.locked.swap(true, Ordering::Acquire) {
             return;
@@ -49,6 +54,14 @@ impl Default for SpinLock {
     }
 }
 
+pub struct SpinGuard<'a>(&'a SpinLock);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
+
 fn xorshift32(state: &mut u32) -> u32 {
     let mut x = *state;
     x ^= x << 13;
@@ -77,14 +90,7 @@ impl ParkQueue {
     }
 
     fn with_waiters<R>(&self, f: impl FnOnce(&mut Vec<Option<(u64, Thread)>>) -> R) -> R {
-        struct Guard<'a>(&'a SpinLock);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.0.unlock();
-            }
-        }
-        self.guard.lock();
-        let _guard = Guard(&self.guard);
+        let _guard = self.guard.guard();
         // SAFETY: доступ к waiters защищён монопольным SpinLock на время вызова f.
         f(unsafe { &mut *self.waiters.get() })
     }

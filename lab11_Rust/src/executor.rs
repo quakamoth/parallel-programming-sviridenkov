@@ -1,4 +1,5 @@
-use crate::future_promise::{FutureError, SharedFuture, promise_pair};
+use crate::future_promise::{SharedFuture, promise_pair};
+use crate::{lock_unpoison, wait_unpoison};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -36,7 +37,7 @@ struct Task {
 impl TaskQueue {
     fn push(&self, task: Arc<Task>) {
         let wake = {
-            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock_unpoison(&self.state);
             if q.stopping {
                 return;
             }
@@ -53,7 +54,7 @@ impl TaskQueue {
             return;
         }
         let wake = {
-            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock_unpoison(&self.state);
             if q.stopping {
                 return;
             }
@@ -73,7 +74,7 @@ impl Wake for Task {
 
     fn wake_by_ref(self: &Arc<Self>) {
         let enqueue = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = lock_unpoison(&self.inner);
             match inner.1 {
                 State::Idle => {
                     inner.1 = State::Queued;
@@ -166,7 +167,7 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         {
-            let mut q = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock_unpoison(&self.queue.state);
             q.stopping = true;
         }
         self.queue.cv.notify_all();
@@ -179,10 +180,10 @@ impl Drop for Executor {
 fn worker_loop(queue: Arc<TaskQueue>) {
     loop {
         let task = {
-            let mut q = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock_unpoison(&queue.state);
             while !q.stopping && q.items.is_empty() {
                 q.idle += 1;
-                q = queue.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                q = wait_unpoison(&queue.cv, q);
                 q.idle -= 1;
             }
             match q.items.pop_front() {
@@ -192,10 +193,7 @@ fn worker_loop(queue: Arc<TaskQueue>) {
         };
 
         let mut fut = {
-            let mut inner = task.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.1 == State::Done {
-                continue;
-            }
+            let mut inner = lock_unpoison(&task.inner);
             let Some(f) = inner.0.take() else {
                 continue;
             };
@@ -206,12 +204,12 @@ fn worker_loop(queue: Arc<TaskQueue>) {
         let waker = Waker::from(Arc::clone(&task));
         let mut cx = Context::from_waker(&waker);
         if fut.as_mut().poll(&mut cx).is_ready() {
-            task.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = State::Done;
+            lock_unpoison(&task.inner).1 = State::Done;
             continue;
         }
 
         let requeue = {
-            let mut inner = task.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = lock_unpoison(&task.inner);
             inner.0 = Some(fut);
             if inner.1 == State::Notified {
                 inner.1 = State::Queued;
@@ -234,7 +232,7 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
             self.wake_by_ref();
         }
         fn wake_by_ref(self: &Arc<Self>) {
-            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *lock_unpoison(&self.0) = true;
             self.1.notify_one();
         }
     }
@@ -248,14 +246,10 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
         if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
             return out;
         }
-        let mut woken = flag.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut woken = lock_unpoison(&flag.0);
         while !*woken {
-            woken = flag.1.wait(woken).unwrap_or_else(|e| e.into_inner());
+            woken = wait_unpoison(&flag.1, woken);
         }
         *woken = false;
     }
-}
-
-pub fn await_shared<T: Clone>(sf: SharedFuture<T>) -> Result<T, FutureError> {
-    block_on(sf)
 }

@@ -66,8 +66,6 @@ struct Shared {
 
 // SAFETY: `state` защищён `self.mutex`, остальные поля потокобезопасны (атомики/Arc).
 unsafe impl Sync for Shared {}
-// SAFETY: все задачи в очереди имеют ограничение `Send + 'static`, поэтому `Shared` безопасно переносить.
-unsafe impl Send for Shared {}
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_> {

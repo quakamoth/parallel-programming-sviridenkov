@@ -39,13 +39,20 @@ void need(std::size_t actual, std::size_t expected, std::string_view usage) {
 }
 
 void write_escaped(std::ostream& out, std::string_view s) {
-    for (char ch : s) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char ch : s) {
         if (ch == '"' || ch == '\\') {
-            out << '\\' << ch;
+            out << '\\' << static_cast<char>(ch);
         } else if (ch == '\n') {
             out << "\\n";
+        } else if (ch == '\r') {
+            out << "\\r";
+        } else if (ch == '\t') {
+            out << "\\t";
+        } else if (ch < 0x20) {
+            out << "\\u00" << kHex[(ch >> 4) & 0xF] << kHex[ch & 0xF];
         } else {
-            out << ch;
+            out << static_cast<char>(ch);
         }
     }
 }

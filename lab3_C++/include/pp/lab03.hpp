@@ -54,7 +54,6 @@ public:
 
 private:
     std::atomic<uint32_t> permits_;
-    std::atomic<uint32_t> waiters_{0};
 };
 
 class Barrier {
@@ -68,7 +67,7 @@ public:
 
 private:
     const uint32_t parties_;
-    std::atomic<uint32_t> arrived_{0};
+    uint32_t arrived_{0};
     std::atomic<uint32_t> generation_{0};
     Mutex phase_mutex_;
 };

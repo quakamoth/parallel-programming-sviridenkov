@@ -15,16 +15,13 @@ struct Inner<T> {
 
 // SAFETY: доступ к `value` и `waker` всегда защищён спинлоком `guard`; `T: Send`.
 unsafe impl<T: Send> Sync for Inner<T> {}
-// SAFETY: `Inner<T>` можно безопасно передавать между потоками при `T: Send`.
-unsafe impl<T: Send> Send for Inner<T> {}
 
 impl<T> Inner<T> {
     fn fulfil(&self, value: T) {
         {
-            self.guard.lock();
+            let _guard = self.guard.guard();
             // SAFETY: `self.guard` захвачен эксклюзивно на время записи `value`.
             unsafe { *self.value.get() = Some(value) };
-            self.guard.unlock();
         }
 
         self.done.store(true, Ordering::Release);
@@ -39,11 +36,9 @@ impl<T> Inner<T> {
 
     fn wake(&self) {
         let waker = {
-            self.guard.lock();
+            let _guard = self.guard.guard();
             // SAFETY: `self.guard` захвачен эксклюзивно на время извлечения `waker`.
-            let waker = unsafe { (*self.waker.get()).take() };
-            self.guard.unlock();
-            waker
+            unsafe { (*self.waker.get()).take() }
         };
 
         if let Some(thread) = waker {
@@ -52,20 +47,17 @@ impl<T> Inner<T> {
     }
 
     fn register_waker(&self, thread: &Thread) {
-        self.guard.lock();
+        let _guard = self.guard.guard();
         if !self.done.load(Ordering::Acquire) {
             // SAFETY: `self.guard` захвачен эксклюзивно на время сохранения `waker`.
             unsafe { *self.waker.get() = Some(thread.clone()) };
         }
-        self.guard.unlock();
     }
 
     fn take_value(&self) -> Option<T> {
-        self.guard.lock();
+        let _guard = self.guard.guard();
         // SAFETY: `self.guard` захвачен эксклюзивно на время извлечения `value`.
-        let value = unsafe { (*self.value.get()).take() };
-        self.guard.unlock();
-        value
+        unsafe { (*self.value.get()).take() }
     }
 }
 

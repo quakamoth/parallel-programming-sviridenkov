@@ -82,9 +82,7 @@ void Semaphore::acquire() {
             }
         }
 
-        waiters_.fetch_add(1, std::memory_order_seq_cst);
         permits_.wait(0, std::memory_order_relaxed);
-        waiters_.fetch_sub(1, std::memory_order_seq_cst);
     }
 }
 
@@ -117,10 +115,10 @@ bool Barrier::arrive_and_wait() {
     MutexGuard phase_guard(phase_mutex_);
     // Generation отличает следующую фазу барьера от текущей и защищает от ложного пробуждения.
     const uint32_t generation = generation_.load(std::memory_order_acquire);
-    const uint32_t arrived = arrived_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const uint32_t arrived = ++arrived_;
 
     if (arrived == parties_) {
-        arrived_.store(0, std::memory_order_relaxed);
+        arrived_ = 0;
         generation_.fetch_add(1, std::memory_order_release);
         generation_.notify_all();
         return true;

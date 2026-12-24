@@ -59,11 +59,12 @@ func RunStack(threads int, ops uint64, naive bool) StackResult {
 	for threadIndex := range threads {
 		go func(index int) {
 			defer wg.Done()
+			var localPushed, localPopped, localPushSum, localPopSum uint64
 			for step := range ops {
 				value := uint64(index)*1_000_003 + step + 1
 				stack.Push(value)
-				pushed.Add(1)
-				pushSum.Add(value)
+				localPushed++
+				localPushSum += value
 
 				var taken uint64
 				var ok bool
@@ -73,10 +74,14 @@ func RunStack(threads int, ops uint64, naive bool) StackResult {
 					taken, ok = stack.Pop()
 				}
 				if ok {
-					popped.Add(1)
-					popSum.Add(taken)
+					localPopped++
+					localPopSum += taken
 				}
 			}
+			pushed.Add(localPushed)
+			popped.Add(localPopped)
+			pushSum.Add(localPushSum)
+			popSum.Add(localPopSum)
 		}(threadIndex)
 	}
 	wg.Wait()
@@ -112,8 +117,9 @@ func RunAba(mode string) AbaResult {
 	stack.Push(2)
 	stack.Push(1)
 
-	var ready, proceed, done, victimOK atomic.Bool
+	var ready, proceed, victimOK atomic.Bool
 	var victimValue atomic.Uint64
+	var victimWG sync.WaitGroup
 
 	popFn := stack.PopNaive
 	hookPopFn := stack.PopNaiveWithHook
@@ -126,8 +132,9 @@ func RunAba(mode string) AbaResult {
 		modeName = "guarded"
 	}
 
+	victimWG.Add(1)
 	go func() {
-		defer done.Store(true)
+		defer victimWG.Done()
 		var once sync.Once
 		value, ok := hookPopFn(func(_, _ *Node) {
 			once.Do(func() { ready.Store(true) })
@@ -148,9 +155,7 @@ func RunAba(mode string) AbaResult {
 	stack.Push(1)
 
 	proceed.Store(true)
-	for !done.Load() {
-		runtime.Gosched()
-	}
+	victimWG.Wait()
 
 	poppedSum := first + second
 	if victimOK.Load() {

@@ -1,3 +1,4 @@
+use crate::lock_unpoison;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -31,7 +32,7 @@ impl Shared {
     fn cancel_all(&self) {
         self.token.cancel();
         let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = {
-            let guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = lock_unpoison(&self.hooks);
             guard.clone()
         };
         for hook in hooks {
@@ -80,7 +81,7 @@ impl TaskScope {
     pub fn on_cancel<F: Fn() + Send + Sync + 'static>(&self, hook: F) {
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(hook);
         {
-            let mut guard = self.shared.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_unpoison(&self.shared.hooks);
             if !self.shared.token.is_cancelled() {
                 guard.push(hook);
                 return;
@@ -108,7 +109,7 @@ impl TaskScope {
                 Err(_) => Some("child task panicked".into()),
             };
             if let Some(msg) = err {
-                let mut guard = shared.first_error.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = lock_unpoison(&shared.first_error);
                 if guard.is_none() {
                     *guard = Some(msg);
                 }
@@ -123,7 +124,7 @@ impl TaskScope {
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
-        match self.shared.first_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        match lock_unpoison(&self.shared.first_error).take() {
             Some(msg) => Err(msg),
             None => Ok(()),
         }

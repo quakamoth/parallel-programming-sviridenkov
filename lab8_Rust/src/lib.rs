@@ -6,13 +6,13 @@ const CACHE_LINE_SIZE: usize = 64;
 const MEASURED_RUNS: usize = 7;
 
 #[repr(align(64))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct U64Slot {
     value: u64,
 }
 
 #[repr(align(64))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct DoubleSlot {
     sum: f64,
     compensation: f64,
@@ -125,15 +125,19 @@ fn scan_block(input: &[u64], output: &mut [u64], mut local: u64, mode: ScanMode)
     }
 }
 
-fn integer_block_sums(data: &[u64], threads: usize) -> Result<Vec<U64Slot>, String> {
+fn parallel_block_sums<T: Sync, S: Copy + Default + Send>(
+    data: &[T],
+    threads: usize,
+    sum_block: impl Fn(&[T]) -> S + Sync,
+) -> Result<Vec<S>, String> {
     let workers = worker_count(data.len(), threads)?;
     if workers == 0 {
         return Ok(Vec::new());
     }
 
-    let mut partials = vec![U64Slot { value: 0 }; workers];
+    let mut partials = vec![S::default(); workers];
     if workers == 1 {
-        partials[0].value = sequential_reduce(data);
+        partials[0] = sum_block(data);
         return Ok(partials);
     }
 
@@ -146,49 +150,24 @@ fn integer_block_sums(data: &[u64], threads: usize) -> Result<Vec<U64Slot>, Stri
             remaining = rest;
             let (begin, end) = block_range(data.len(), workers, index);
             let block = &data[begin..end];
+            let sum_block = &sum_block;
             scope.spawn(move || {
-                slot[0].value = sequential_reduce(block);
+                slot[0] = sum_block(block);
             });
         }
-        slot0.value = sequential_reduce(block0);
+        *slot0 = sum_block(block0);
     });
     Ok(partials)
 }
 
+fn integer_block_sums(data: &[u64], threads: usize) -> Result<Vec<U64Slot>, String> {
+    parallel_block_sums(data, threads, |block| U64Slot {
+        value: sequential_reduce(block),
+    })
+}
+
 fn float_block_sums(data: &[f64], threads: usize, kahan: bool) -> Result<Vec<DoubleSlot>, String> {
-    let workers = worker_count(data.len(), threads)?;
-    if workers == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut partials = vec![
-        DoubleSlot {
-            sum: 0.0,
-            compensation: 0.0
-        };
-        workers
-    ];
-    if workers == 1 {
-        partials[0] = sum_float_block(data, kahan);
-        return Ok(partials);
-    }
-
-    let (slot0, mut remaining) = partials.split_first_mut().expect("есть слот 0");
-    let (begin0, end0) = block_range(data.len(), workers, 0);
-    let block0 = &data[begin0..end0];
-    thread::scope(|scope| {
-        for index in 1..workers {
-            let (slot, rest) = remaining.split_at_mut(1);
-            remaining = rest;
-            let (begin, end) = block_range(data.len(), workers, index);
-            let block = &data[begin..end];
-            scope.spawn(move || {
-                slot[0] = sum_float_block(block, kahan);
-            });
-        }
-        *slot0 = sum_float_block(block0, kahan);
-    });
-    Ok(partials)
+    parallel_block_sums(data, threads, |block| sum_float_block(block, kahan))
 }
 
 pub fn reduce_parallel(data: &[u64], threads: usize) -> Result<u64, String> {

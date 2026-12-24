@@ -71,7 +71,7 @@ impl TreiberStack {
                 .is_ok()
             {
                 // SAFETY: узел ещё защищён `guard` и уже отцеплен от стека этим потоком.
-                let value = unsafe { (*head).value };
+                let value = unsafe { (*head).value.load(Ordering::Relaxed) };
                 guard.clear();
                 // SAFETY: `head` отцеплен от стека, а `guard` принадлежит текущему потоку.
                 unsafe { self.registry.retire(guard.slot(), head) };
@@ -110,8 +110,8 @@ impl TreiberStack {
                 .compare_exchange(head, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                // SAFETY: узел выделен пулом и не освобождается ОС до `Drop` пула.
-                let value = unsafe { (*head).value };
+                // SAFETY: узел выделен пулом и не освобождается ОС до `Drop` пула; поле `value` атомарно.
+                let value = unsafe { (*head).value.load(Ordering::Relaxed) };
                 // SAFETY: `head` снят с вершины стека и возвращается в список свободных узлов пула.
                 unsafe { self.pool.release(head) };
                 return Some(value);

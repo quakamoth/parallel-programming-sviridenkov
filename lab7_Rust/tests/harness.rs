@@ -124,9 +124,9 @@ fn default_schedule_and_empty_speedup_match_protocol() {
     assert!(skew.contains("\"schedule\":\"static\""));
     let bench = success(&["bench", "0", "2"]);
     assert_eq!(number(&bench, "elements"), 0);
-    assert!(bench.contains("\"elements_per_sec\":0"));
+    assert!(bench.contains("\"elements_per_sec\":0}") || bench.contains("\"elements_per_sec\":0,"));
     let speedup = success(&["speedup", "0", "2"]);
-    assert!(speedup.contains("\"speedup\":0"));
+    assert!(speedup.contains("\"speedup\":0}") || speedup.contains("\"speedup\":0,"));
     assert!(boolean(&speedup, "checksums_match"));
 }
 

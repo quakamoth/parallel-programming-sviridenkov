@@ -128,8 +128,13 @@ int run(std::span<const std::string_view> args) {
             return 2;
         }
         bool cas = false;
-        if (args.size() > 4 && args[4] == "--cas") {
-            cas = true;
+        if (args.size() > 4) {
+            if (args[4] == "--cas") {
+                cas = true;
+            } else {
+                std::cerr << "неизвестный флаг: " << args[4] << '\n';
+                return 2;
+            }
         }
         const auto res = pp::bench_counter(threads, n, order, cas);
         std::cout << std::fixed << std::setprecision(6)

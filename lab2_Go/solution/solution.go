@@ -34,6 +34,9 @@ func (s *SpinLock) Lock() {
 		for s.locked.Load() {
 			delay := backoff + xorshift32(&rng)%backoff
 			for range delay {
+				if !s.locked.Load() {
+					break
+				}
 				runtime.Gosched()
 			}
 			if backoff < 1024 {
@@ -73,17 +76,12 @@ func (q *WaitQueue) Push() (int, chan struct{}) {
 }
 
 func (q *WaitQueue) Remove(slot int, ch chan struct{}) {
-	if slot < 0 {
-		return
-	}
 	q.guard.Lock()
 	if slot < len(q.slots) && q.slots[slot] == ch {
 		q.slots[slot] = nil
 	}
 	q.guard.Unlock()
 }
-
-func (q *WaitQueue) Park(ch chan struct{}) { <-ch }
 
 func (q *WaitQueue) WakeOne() {
 	q.guard.Lock()
@@ -97,10 +95,7 @@ func (q *WaitQueue) WakeOne() {
 	}
 	q.guard.Unlock()
 	if target != nil {
-		select {
-		case target <- struct{}{}:
-		default:
-		}
+		target <- struct{}{}
 	}
 }
 
@@ -111,10 +106,7 @@ func (q *WaitQueue) WakeAll() {
 	q.guard.Unlock()
 	for _, ch := range targets {
 		if ch != nil {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
+			ch <- struct{}{}
 		}
 	}
 }
@@ -127,9 +119,10 @@ const (
 
 type Mutex struct {
 	state atomic.Uint32
+	_     [cacheLine - 4]byte
 	queue WaitQueue
 	parks atomic.Uint64
-	_     [cacheLine]byte
+	_     [cacheLine - 8]byte
 }
 
 func (m *Mutex) Lock() {
@@ -149,14 +142,13 @@ func (m *Mutex) Lock() {
 			return
 		}
 		m.parks.Add(1)
-		m.queue.Park(ch)
+		<-ch
 		m.queue.Remove(slot, ch)
 	}
 }
 
-func (m *Mutex) TryLock() bool   { return m.state.CompareAndSwap(mutexFree, mutexLocked) }
-func (m *Mutex) Unlock()         { if m.state.Swap(mutexFree) != mutexLocked { m.queue.WakeOne() } }
-func (m *Mutex) ParkCount() uint64 { return m.parks.Load() }
+func (m *Mutex) TryLock() bool { return m.state.CompareAndSwap(mutexFree, mutexLocked) }
+func (m *Mutex) Unlock()       { if m.state.Swap(mutexFree) != mutexLocked { m.queue.WakeOne() } }
 
 const (
 	writerBit  uint32 = 0x80000000
@@ -166,6 +158,7 @@ const (
 type RWLock struct {
 	state          atomic.Uint32
 	pendingWriters atomic.Uint32
+	_              [cacheLine - 8]byte
 	queue          WaitQueue
 }
 
@@ -191,7 +184,7 @@ func (r *RWLock) parkUntil(tryAcquire func() bool) {
 			r.queue.Remove(slot, ch)
 			return
 		}
-		r.queue.Park(ch)
+		<-ch
 		r.queue.Remove(slot, ch)
 	}
 }
@@ -207,13 +200,8 @@ func (r *RWLock) RLock() {
 			}
 			runtime.Gosched()
 		}
-		slot, ch := r.queue.Push()
-		if r.TryRLock() {
-			r.queue.Remove(slot, ch)
-			return
-		}
-		r.queue.Park(ch)
-		r.queue.Remove(slot, ch)
+		r.parkUntil(r.TryRLock)
+		return
 	}
 }
 

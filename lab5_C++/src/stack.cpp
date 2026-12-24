@@ -81,7 +81,6 @@ std::optional<int> StackGuarded::pop_with_hook(const std::function<void()>& hook
         }
 
         if (head == nullptr) {
-            hazards_.clear(slot);
             return std::nullopt;
         }
 

@@ -232,10 +232,12 @@ ChannelCheck check_channel(std::size_t cap, std::uint64_t items,
     }
 
     const std::uint64_t total = static_cast<std::uint64_t>(senders) * items;
-    std::uint64_t exp_sum = 0, exp_xor = 0;
-    for (std::uint64_t v = 1; v <= total; ++v) {
-        exp_sum += v;
-        exp_xor ^= v;
+    const std::uint64_t exp_sum = (total % 2 == 0) ? (total / 2) * (total + 1) : ((total + 1) / 2) * total;
+    std::uint64_t exp_xor = 0;
+    switch (total & 3) {
+        case 0: exp_xor = total; break;
+        case 1: exp_xor = 1; break;
+        case 2: exp_xor = total + 1; break;
     }
 
     const bool refused = !ch.try_send(999) && !ch.send(999);

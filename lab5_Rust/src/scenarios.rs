@@ -31,24 +31,32 @@ pub fn run_stack(threads: usize, ops: u64, naive: bool) -> StackResult {
             let pop_sum = Arc::clone(&pop_sum);
 
             scope.spawn(move || {
+                let mut local_pushed = 0u64;
+                let mut local_popped = 0u64;
+                let mut local_push_sum = 0u64;
+                let mut local_pop_sum = 0u64;
                 for step in 0..ops {
                     let value = thread_index as u64 * 1_000_003 + step + 1;
                     stack.push(value);
-                    pushed.fetch_add(1, Ordering::Relaxed);
-                    push_sum.fetch_add(value, Ordering::Relaxed);
+                    local_pushed += 1;
+                    local_push_sum = local_push_sum.wrapping_add(value);
 
                     let taken = if naive {
-                        // SAFETY: naive-режим намеренно тестирует стек без hazard pointers,
-                        // узлы удерживаются в `NodePool` и не освобождаются ОС во время прогона.
+                        // SAFETY: naive-режим намеренно тестирует стек без hazard pointers;
+                        // узлы удерживаются в `NodePool` до конца прогона, а `value` атомарен.
                         unsafe { stack.pop_naive() }
                     } else {
                         stack.pop()
                     };
                     if let Some(value) = taken {
-                        popped.fetch_add(1, Ordering::Relaxed);
-                        pop_sum.fetch_add(value, Ordering::Relaxed);
+                        local_popped += 1;
+                        local_pop_sum = local_pop_sum.wrapping_add(value);
                     }
                 }
+                pushed.fetch_add(local_pushed, Ordering::Relaxed);
+                popped.fetch_add(local_popped, Ordering::Relaxed);
+                push_sum.fetch_add(local_push_sum, Ordering::Relaxed);
+                pop_sum.fetch_add(local_pop_sum, Ordering::Relaxed);
             });
         }
     });
@@ -74,7 +82,6 @@ pub fn run_stack(threads: usize, ops: u64, naive: bool) -> StackResult {
 pub fn run_aba(mode: &str) -> AbaResult {
     let guarded = mode == "guarded";
     let (stack, pool) = new_stack();
-    pool.clear_free();
 
     stack.push(3);
     stack.push(2);

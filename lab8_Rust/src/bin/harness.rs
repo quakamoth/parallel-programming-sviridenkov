@@ -59,7 +59,7 @@ fn parse_scan_mode(text: &str) -> Result<ScanMode, String> {
     }
 }
 
-fn print_reduce_benchmark(result: BenchmarkResult, n: usize) {
+fn print_benchmark(result: BenchmarkResult, n: usize) {
     println!(
         "{{\"elements\":{n},\"seconds\":{},\"elements_per_sec\":{}}}",
         result.seconds, result.elements_per_sec
@@ -142,14 +142,14 @@ fn run(args: &[String]) -> Result<(), String> {
             let n = parse_size(&rest[0], "n")?;
             let threads = parse_threads(&rest[1])?;
             let data = make_integer_data(n);
-            print_reduce_benchmark(benchmark_reduce(&data, threads)?, n);
+            print_benchmark(benchmark_reduce(&data, threads)?, n);
         }
         "bench-scan" => {
             require_arity(rest, 2, 2, "bench-scan <n> <threads>")?;
             let n = parse_size(&rest[0], "n")?;
             let threads = parse_threads(&rest[1])?;
             let data = make_integer_data(n);
-            print_reduce_benchmark(benchmark_scan(&data, threads)?, n);
+            print_benchmark(benchmark_scan(&data, threads)?, n);
         }
         other => {
             usage();

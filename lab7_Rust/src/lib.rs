@@ -4,7 +4,6 @@ use std::thread;
 use std::time::Instant;
 
 pub const MIN_CHUNK: usize = 256;
-pub const CACHE_LINE: usize = 64;
 
 const GOLDEN: u64 = 0x9E3779B97F4A7C15;
 const MIX1: u64 = 0xBF58476D1CE4E5B9;

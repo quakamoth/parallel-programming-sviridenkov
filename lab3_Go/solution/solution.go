@@ -34,6 +34,9 @@ func (s *SpinLock) Lock() {
 		for s.locked.Load() {
 			delay := backoff + xorshift32(&rng)%backoff
 			for range delay {
+				if !s.locked.Load() {
+					break
+				}
 				runtime.Gosched()
 			}
 			if backoff < 1024 {
@@ -46,8 +49,7 @@ func (s *SpinLock) Lock() {
 	}
 }
 
-func (s *SpinLock) TryLock() bool { return !s.locked.Swap(true) }
-func (s *SpinLock) Unlock()       { s.locked.Store(false) }
+func (s *SpinLock) Unlock() { s.locked.Store(false) }
 
 const spinBeforePark = 64
 
@@ -73,9 +75,6 @@ func (q *WaitQueue) Push() (int, chan struct{}) {
 }
 
 func (q *WaitQueue) Remove(slot int, ch chan struct{}) bool {
-	if slot < 0 {
-		return false
-	}
 	q.guard.Lock()
 	defer q.guard.Unlock()
 	if slot < len(q.slots) && q.slots[slot] == ch {
@@ -84,8 +83,6 @@ func (q *WaitQueue) Remove(slot int, ch chan struct{}) bool {
 	}
 	return false
 }
-
-func (q *WaitQueue) Park(ch chan struct{}) { <-ch }
 
 func (q *WaitQueue) WakeOne() {
 	q.guard.Lock()
@@ -99,10 +96,7 @@ func (q *WaitQueue) WakeOne() {
 	}
 	q.guard.Unlock()
 	if target != nil {
-		select {
-		case target <- struct{}{}:
-		default:
-		}
+		target <- struct{}{}
 	}
 }
 
@@ -113,10 +107,7 @@ func (q *WaitQueue) WakeAll() {
 	q.guard.Unlock()
 	for _, ch := range targets {
 		if ch != nil {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
+			ch <- struct{}{}
 		}
 	}
 }
@@ -129,9 +120,10 @@ const (
 
 type Mutex struct {
 	state atomic.Uint32
+	_     [cacheLine - 4]byte
 	queue WaitQueue
 	parks atomic.Uint64
-	_     [cacheLine]byte
+	_     [cacheLine - 8]byte
 }
 
 func (m *Mutex) Lock() {
@@ -151,7 +143,7 @@ func (m *Mutex) Lock() {
 			return
 		}
 		m.parks.Add(1)
-		m.queue.Park(ch)
+		<-ch
 		m.queue.Remove(slot, ch)
 	}
 }
@@ -236,7 +228,7 @@ func (s *Semaphore) Acquire() {
 			}
 			return
 		}
-		s.queue.Park(ch)
+		<-ch
 		s.queue.Remove(slot, ch)
 	}
 }
@@ -295,7 +287,6 @@ func (b *Barrier) Generation() uint32 { return b.generationID.Load() }
 
 type Latch struct {
 	remaining atomic.Uint32
-	guard     SpinLock
 	opened    chan struct{}
 	premature atomic.Uint64
 	once      atomic.Bool
@@ -325,9 +316,7 @@ func (l *Latch) CountDown(n uint32) {
 		}
 		if l.remaining.CompareAndSwap(cur, next) {
 			if next == 0 && l.once.CompareAndSwap(false, true) {
-				l.guard.Lock()
 				close(l.opened)
-				l.guard.Unlock()
 			}
 			return
 		}
@@ -336,13 +325,7 @@ func (l *Latch) CountDown(n uint32) {
 
 func (l *Latch) Wait() {
 	for l.remaining.Load() != 0 {
-		l.guard.Lock()
-		opened := l.opened
-		l.guard.Unlock()
-		if l.remaining.Load() == 0 {
-			return
-		}
-		<-opened
+		<-l.opened
 		if l.remaining.Load() != 0 {
 			l.premature.Add(1)
 		}
@@ -555,7 +538,7 @@ func RunBarrier(threads int, rounds uint64) BarrierResult {
 				if barrier.ArriveAndWait() {
 					leaders.Add(1)
 				}
-				if arrivals.Load() < uint64(threads)*(round+1) || barrier.Generation() != uint32(round+1) {
+				if arrivals.Load() < uint64(threads)*(round+1) || int32(barrier.Generation()-uint32(round+1)) < 0 {
 					violations.Add(1)
 				}
 			}

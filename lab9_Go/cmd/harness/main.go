@@ -62,7 +62,7 @@ func run(args []string) error {
 		if err := need(rest, 0, 0, "info"); err != nil {
 			return err
 		}
-		fmt.Println(`{"lab":9,"language":"Go","algorithms":["merge","sample","sequential"]}`)
+		fmt.Println(`{"lab":9,"language":"go","algorithms":["merge","sample","sequential"]}`)
 		return nil
 	}
 

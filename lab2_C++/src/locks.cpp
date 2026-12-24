@@ -75,10 +75,6 @@ bool Mutex::spin_before_park() {
             uint32_t expected = 0;
             if (state_.compare_exchange_weak(expected, 1, std::memory_order_acquire,
                                              std::memory_order_relaxed)) {
-                if (sleepers_.load(std::memory_order_seq_cst) == 0) {
-                    return true;
-                }
-                state_.store(2, std::memory_order_relaxed);
                 return true;
             }
         }
@@ -97,7 +93,7 @@ void Mutex::lock_contended() {
         const uint32_t seen = wake_seq_.load(std::memory_order_seq_cst);
 
         uint32_t expected = 0;
-        if (state_.compare_exchange_strong(expected, 2, std::memory_order_seq_cst,
+        if (state_.compare_exchange_strong(expected, 1, std::memory_order_seq_cst,
                                            std::memory_order_seq_cst)) {
             sleepers_.fetch_sub(1, std::memory_order_seq_cst);
             return;

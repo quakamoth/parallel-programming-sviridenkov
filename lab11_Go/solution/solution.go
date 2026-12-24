@@ -63,15 +63,6 @@ func (p *Promise[T]) SetError(err error) error {
 	return p.complete(zero, err)
 }
 
-func (f *Future[T]) IsReady() bool {
-	select {
-	case <-f.s.done:
-		return true
-	default:
-		return false
-	}
-}
-
 func (f *Future[T]) Get() (T, error) {
 	<-f.s.done
 	return f.s.value, f.s.err
@@ -180,26 +171,35 @@ func executeBatch(tasks uint64, threads int, trackPeak bool) (uint64, int, error
 		return 0, 0, nil
 	}
 
-	// Буферизованный канал ограничивает число одновременно работающих горутин.
-	sem := make(chan struct{}, threads)
+	workers := threads
+	if uint64(workers) > tasks {
+		workers = int(tasks)
+	}
+
+	// Фиксированный пул воркеров ограничивает и число горутин, и одновременное выполнение.
 	results := make([]uint64, tasks)
+	var next atomic.Uint64
 	var active, peak atomic.Int64
 	var wg sync.WaitGroup
-	wg.Add(int(tasks))
+	wg.Add(workers)
 
-	for i := uint64(1); i <= tasks; i++ {
-		go func(idx uint64) {
+	for range workers {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			if trackPeak {
-				bumpPeak(&peak, active.Add(1))
+			for {
+				idx := next.Add(1)
+				if idx > tasks {
+					return
+				}
+				if trackPeak {
+					bumpPeak(&peak, active.Add(1))
+				}
+				results[idx-1] = Mix64Task(idx)
+				if trackPeak {
+					active.Add(-1)
+				}
 			}
-			results[idx-1] = Mix64Task(idx)
-			if trackPeak {
-				active.Add(-1)
-			}
-			<-sem
-		}(i)
+		}()
 	}
 	wg.Wait()
 

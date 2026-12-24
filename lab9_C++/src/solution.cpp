@@ -66,6 +66,9 @@ void sample_sort(std::vector<std::uint64_t>& data, std::size_t threads) {
     }
 
     const std::size_t count = std::min(threads, data.size());
+    if (count > std::numeric_limits<std::size_t>::max() / count) {
+        throw std::length_error("слишком много потоков для выборки PSRS");
+    }
     const std::size_t base = data.size() / count;
     const std::size_t rem = data.size() % count;
 
@@ -78,10 +81,6 @@ void sample_sort(std::vector<std::uint64_t>& data, std::size_t threads) {
     parallel_for(count, [&](std::size_t b) {
         std::ranges::sort(span.subspan(offsets[b], offsets[b + 1] - offsets[b]));
     });
-
-    if (count > std::numeric_limits<std::size_t>::max() / count) {
-        throw std::length_error("слишком много потоков для выборки PSRS");
-    }
 
     std::vector<std::uint64_t> samples;
     samples.reserve(count * count);

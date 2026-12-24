@@ -124,12 +124,17 @@ void ThreadPool::shutdown(bool wait_for_tasks) {
         }
 
         abandon_pending();
+
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            joined_ = true;
+        }
     });
 }
 
 bool ThreadPool::stopped() const {
     std::lock_guard<std::mutex> guard(mutex_);
-    return stopping_ && threads_.empty();
+    return joined_;
 }
 
 void ThreadPool::register_state(std::shared_ptr<FutureStateBase> state) {

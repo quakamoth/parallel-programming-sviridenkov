@@ -69,6 +69,8 @@ func run(args []string) error {
 		for _, item := range rest[3:] {
 			if item == "--cas" {
 				cas = true
+			} else {
+				return fmt.Errorf("неизвестный флаг: %s", item)
 			}
 		}
 

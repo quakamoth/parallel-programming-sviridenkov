@@ -14,7 +14,8 @@ fn usage() {
   litmus <N> <relaxed|seqcst>
   spsc <capacity> <items>
   bench-counter <T> <N> <ordering>
-  bench-spsc <capacity> <items>"#
+  bench-spsc <capacity> <items>
+  capacity <N>"#
     );
 }
 
@@ -34,14 +35,18 @@ fn run(args: &[String]) -> Result<(), String> {
         "info" => println!(r#"{{"lab":1,"language":"rust","edition":"2024","cache_line":64}}"#),
 
         "counter" => {
-            if rest.len() < 3 {
+            if rest.len() < 3 || rest.len() > 4 {
                 usage();
                 return Err("использование: counter <T> <N> <relaxed|seqcst> [--cas]".into());
             }
             let threads: usize = parse(&rest[0], "threads")?;
             let n: u64 = parse(&rest[1], "n")?;
             let order = RuntimeOrder::parse(&rest[2])?;
-            let cas = rest.iter().any(|arg| arg == "--cas");
+            let cas = match rest.get(3).map(String::as_str) {
+                None => false,
+                Some("--cas") => true,
+                Some(flag) => return Err(format!("неизвестный флаг: {flag}")),
+            };
 
             let total = run_counter(threads, n, order, cas);
             let expected = threads as u64 * n;

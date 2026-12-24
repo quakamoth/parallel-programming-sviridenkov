@@ -113,23 +113,23 @@ fn alternating_measurements(
             static_samples.push(measure_median(n, threads, Schedule::Static, true, 1).unwrap());
         }
     }
+    let expected_static = static_samples[0].checksum;
+    let expected_dynamic = dynamic_samples[0].checksum;
+    assert!(static_samples.iter().all(|s| s.checksum == expected_static));
+    assert!(dynamic_samples.iter().all(|s| s.checksum == expected_dynamic));
     static_samples.sort_unstable_by(|left, right| left.seconds.total_cmp(&right.seconds));
     dynamic_samples.sort_unstable_by(|left, right| left.seconds.total_cmp(&right.seconds));
-    let index = samples_middle(repetitions);
+    let index = repetitions / 2;
     (
         Measurement {
-            checksum: static_samples[0].checksum,
+            checksum: expected_static,
             seconds: static_samples[index].seconds,
         },
         Measurement {
-            checksum: dynamic_samples[0].checksum,
+            checksum: expected_dynamic,
             seconds: dynamic_samples[index].seconds,
         },
     )
-}
-
-fn samples_middle(len: usize) -> usize {
-    len / 2
 }
 
 #[test]

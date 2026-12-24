@@ -1,6 +1,6 @@
 #include "pp/counter.hpp"
 
-#include <stdexcept>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -35,20 +35,10 @@ uint64_t run_counter_impl(uint64_t threads, uint64_t n, bool cas) {
 }
 
 uint64_t run_counter(uint64_t threads, uint64_t n, std::memory_order order, bool cas) {
-    switch (order) {
-        case std::memory_order_relaxed:
-            return run_counter_impl<std::memory_order_relaxed>(threads, n, cas);
-        case std::memory_order_seq_cst:
-            return run_counter_impl<std::memory_order_seq_cst>(threads, n, cas);
-        case std::memory_order_acquire:
-            return run_counter_impl<std::memory_order_acquire>(threads, n, cas);
-        case std::memory_order_release:
-            return run_counter_impl<std::memory_order_release>(threads, n, cas);
-        case std::memory_order_acq_rel:
-            return run_counter_impl<std::memory_order_acq_rel>(threads, n, cas);
-        default:
-            return run_counter_impl<std::memory_order_seq_cst>(threads, n, cas);
+    if (order == std::memory_order_relaxed) {
+        return run_counter_impl<std::memory_order_relaxed>(threads, n, cas);
     }
+    return run_counter_impl<std::memory_order_seq_cst>(threads, n, cas);
 }
 
 CounterBenchResult bench_counter(uint64_t threads, uint64_t n, std::memory_order order, bool cas) {

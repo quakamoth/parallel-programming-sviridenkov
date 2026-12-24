@@ -53,12 +53,10 @@ public:
     StealResult<T> steal();
 
     bool empty() const;
-    std::size_t size() const;
     std::size_t capacity() const;
     std::size_t growth_count() const { return rings_.size() - 1; }
     std::size_t retained_buffers() const { return rings_.size(); }
     std::size_t successful_steals() const { return steals_.load(std::memory_order_relaxed); }
-    std::size_t empty_steals() const { return empty_steals_.load(std::memory_order_relaxed); }
     std::size_t aborted_steals() const { return aborted_steals_.load(std::memory_order_relaxed); }
     std::size_t steal_attempts() const { return attempts_.load(std::memory_order_relaxed); }
 
@@ -75,16 +73,15 @@ private:
     alignas(64) std::atomic<std::size_t> top_{0};
     alignas(64) std::atomic<std::size_t> bottom_{0};
     alignas(64) std::atomic<std::size_t> readers_{0};
-    std::atomic<bool> growing_{false};
-    std::atomic<Ring*> active_{nullptr};
+    alignas(64) std::atomic<bool> growing_{false};
+    alignas(64) std::atomic<Ring*> active_{nullptr};
 
     alignas(64) std::atomic<std::size_t> attempts_{0};
-    std::atomic<std::size_t> steals_{0};
-    std::atomic<std::size_t> empty_steals_{0};
-    std::atomic<std::size_t> aborted_steals_{0};
+    alignas(64) std::atomic<std::size_t> steals_{0};
+    alignas(64) std::atomic<std::size_t> aborted_steals_{0};
 
     // Старые буферы удерживаются до разрушения дека, чтобы вор при steal() не читал освобождённое.
-    std::vector<std::unique_ptr<Ring>> rings_;
+    alignas(64) std::vector<std::unique_ptr<Ring>> rings_;
 };
 
 enum class SchedulerMode { WorkStealing, Shared };
@@ -124,8 +121,8 @@ struct FibResult {
     std::uint64_t aborts{0};
     std::uint64_t attempts{0};
     std::uint64_t pending{0};
-    std::size_t max_per_worker{0};
-    std::size_t min_per_worker{0};
+    std::uint64_t max_per_worker{0};
+    std::uint64_t min_per_worker{0};
     std::size_t threads{0};
     std::vector<std::uint64_t> per_worker;
     SchedulerMode mode{SchedulerMode::WorkStealing};

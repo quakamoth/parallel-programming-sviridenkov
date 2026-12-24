@@ -86,7 +86,6 @@ AbaResult run_aba_impl(const char* mode) {
     result.mode = mode;
 
     Stack stack;
-    stack.pool().clear_free_list();
     stack.push(3);
     stack.push(2);
     stack.push(1);

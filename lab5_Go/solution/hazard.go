@@ -73,7 +73,6 @@ type NodePool struct {
 	free      []*Node
 	head      int
 	allocated atomic.Uint64
-	recycled  atomic.Uint64
 	freed     atomic.Uint64
 }
 
@@ -100,7 +99,6 @@ func (p *NodePool) Allocate(value uint64) *Node {
 
 	if reused != nil {
 		reused.set(value, nil)
-		p.recycled.Add(1)
 		return reused
 	}
 
@@ -122,20 +120,10 @@ func (p *NodePool) Release(node *Node) {
 
 func (p *NodePool) Allocated() uint64 { return p.allocated.Load() }
 
-func (p *NodePool) Recycled() uint64 { return p.recycled.Load() }
-
 func (p *NodePool) Freed() uint64 { return p.freed.Load() }
 
 func (p *NodePool) FreeLen() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.free) - p.head
-}
-
-func (p *NodePool) ClearFree() {
-	p.mu.Lock()
-	clear(p.free)
-	p.free = nil
-	p.head = 0
-	p.mu.Unlock()
 }

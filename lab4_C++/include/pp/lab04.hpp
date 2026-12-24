@@ -72,14 +72,18 @@ public:
         }
 
         void abandon() override {
+            bool notify = false;
             {
                 std::lock_guard<std::mutex> guard(mutex);
                 if (!done_) {
                     done_ = true;
                     abandoned_ = true;
+                    notify = true;
                 }
             }
-            cv.notify_all();
+            if (notify) {
+                cv.notify_all();
+            }
         }
 
         bool ready() override {
@@ -161,6 +165,7 @@ public:
             } catch (...) {
                 state->fail(std::current_exception());
             }
+            on_drop->state.reset();
         };
 
         if (!submit(std::move(wrapper))) {
@@ -188,6 +193,7 @@ private:
     std::deque<Task> queue_;
     bool accepting_{true};
     bool stopping_{false};
+    bool joined_{false};
     std::size_t waiting_workers_{0};
     std::vector<std::jthread> threads_;
     std::atomic<uint64_t> rejected_{0};

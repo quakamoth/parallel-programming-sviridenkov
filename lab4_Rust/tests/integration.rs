@@ -340,9 +340,6 @@ fn bench_reports_positive_throughput() {
     let result = run_bench(4, 5000).unwrap();
     assert_eq!(result.tasks, 5000);
     assert!(result.tasks_per_sec > 0.0);
-
-    let start = Instant::now();
-    assert!(start.elapsed() < Duration::from_secs(60));
 }
 
 #[test]

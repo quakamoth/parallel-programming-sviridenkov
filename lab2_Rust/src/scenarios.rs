@@ -54,7 +54,7 @@ fn run_workers<L: Lock + Sync>(lock: &L, threads: usize, per_thread: u64, body: 
 fn measure_mutex<L: Lock + Sync>(lock: &L, threads: usize, per_thread: u64) -> MutexResult {
     let value = AtomicU64::new(0);
     let inside = AtomicU32::new(0);
-    let max_inside = AtomicU32::new(1);
+    let max_inside = AtomicU32::new(0);
     let seconds = run_workers(lock, threads, per_thread, || {
         raise_max(&max_inside, inside.fetch_add(1, Ordering::Relaxed) + 1);
         value.fetch_add(1, Ordering::Relaxed);

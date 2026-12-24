@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::cell::{Cell, UnsafeCell};
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub trait MemOrder: Copy + Send + Sync + 'static {
@@ -177,7 +180,7 @@ fn run_litmus_impl<M: MemOrder>(iterations: u64) -> LitmusResult {
 
     let left = LitmusSide::new();
     let right = LitmusSide::new();
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
         let t1 = scope.spawn(|| litmus_worker::<M>(&left, &right, &stop, 0x1234_5678));
@@ -210,8 +213,8 @@ fn run_litmus_impl<M: MemOrder>(iterations: u64) -> LitmusResult {
         stop.store(true, Ordering::Release);
         left.start.0.fetch_add(1, Ordering::Release);
         right.start.0.fetch_add(1, Ordering::Release);
-        let _ = t1.join();
-        let _ = t2.join();
+        t1.join().expect("поток litmus 1 завершился паникой");
+        t2.join().expect("поток litmus 2 завершился паникой");
     });
 
     result
@@ -223,10 +226,6 @@ pub fn run_litmus(iterations: u64, order: RuntimeOrder) -> LitmusResult {
         RuntimeOrder::SeqCst => run_litmus_impl::<SeqCst>(iterations),
     }
 }
-
-use std::cell::{Cell, UnsafeCell};
-use std::marker::PhantomData;
-use std::mem::MaybeUninit;
 
 /// ```compile_fail
 /// let mut queue = pp_lab::SpscQueue::new(1);
@@ -296,8 +295,8 @@ impl<T> SpscQueue<T> {
     }
 
     pub fn split(&mut self) -> (Producer<'_, T>, Consumer<'_, T>) {
-        let head = self.head.0.load(Ordering::Acquire);
-        let tail = self.tail.0.load(Ordering::Acquire);
+        let head = *self.head.0.get_mut();
+        let tail = *self.tail.0.get_mut();
         let queue: &SpscQueue<T> = self;
 
         (
@@ -367,8 +366,8 @@ impl<T> Consumer<'_, T> {
 
 impl<T> Drop for SpscQueue<T> {
     fn drop(&mut self) {
-        let head = self.head.0.load(Ordering::Acquire);
-        let tail = self.tail.0.load(Ordering::Acquire);
+        let head = *self.head.0.get_mut();
+        let tail = *self.tail.0.get_mut();
         let remaining = tail.wrapping_sub(head);
 
         for offset in 0..remaining {

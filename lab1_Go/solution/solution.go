@@ -1,6 +1,7 @@
 package solution
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,12 +21,8 @@ func ParseOrdering(text string) (Ordering, error) {
 	case "seqcst":
 		return SeqCst, nil
 	}
-	return SeqCst, &ArgError{Msg: "неизвестный порядок памяти: " + text}
+	return SeqCst, fmt.Errorf("неизвестный порядок памяти: %s", text)
 }
-
-type ArgError struct{ Msg string }
-
-func (e *ArgError) Error() string { return e.Msg }
 
 const CacheLine = 64
 
@@ -218,10 +215,12 @@ type SpscQueue[T any] struct {
 
 	_          [CacheLine]byte
 	tail       atomic.Uint64
+	_          [CacheLine]byte
 	cachedHead uint64
 
 	_          [CacheLine]byte
 	head       atomic.Uint64
+	_          [CacheLine]byte
 	cachedTail uint64
 
 	_ [CacheLine]byte
@@ -269,7 +268,9 @@ func (q *SpscQueue[T]) TryPop() (T, bool) {
 		}
 	}
 
+	var zero T
 	item := q.buf[currentHead&q.mask]
+	q.buf[currentHead&q.mask] = zero
 	q.head.Store(currentHead + 1)
 	return item, true
 }

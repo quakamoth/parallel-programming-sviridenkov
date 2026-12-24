@@ -4,10 +4,18 @@ pub mod scope;
 pub use channel::BoundedChannel;
 pub use scope::{CancelToken, TaskScope};
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub(crate) fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn wait_unpoison<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
 
 pub const MAX_STAGES: usize = 128;
 pub const MAX_WORKERS: usize = 256;
@@ -197,7 +205,17 @@ pub fn check_channel(
     }
 
     let total = (senders as u64) * items;
-    let (expected_sum, expected_xor) = (1..=total).fold((0u64, 0u64), |(s, x), v| (s.wrapping_add(v), x ^ v));
+    let expected_sum = if total % 2 == 0 {
+        (total / 2).wrapping_mul(total.wrapping_add(1))
+    } else {
+        (total.wrapping_add(1) / 2).wrapping_mul(total)
+    };
+    let expected_xor = match total & 3 {
+        0 => total,
+        1 => 1,
+        2 => total.wrapping_add(1),
+        _ => 0,
+    };
     let refused = !ch.try_send(999) && !ch.send(999);
 
     let drain = BoundedChannel::new(4);

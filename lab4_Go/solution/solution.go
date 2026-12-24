@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,22 +11,8 @@ import (
 
 const MaxNestedDepth uint64 = 20
 
-type queueLock struct {
-	locked atomic.Bool
-}
-
-func (l *queueLock) Lock() {
-	for !l.locked.CompareAndSwap(false, true) {
-		runtime.Gosched()
-	}
-}
-
-func (l *queueLock) Unlock() {
-	l.locked.Store(false)
-}
-
 type Future[T any] struct {
-	mu        *queueLock
+	mu        sync.Mutex
 	ready     *sync.Cond
 	done      bool
 	value     T
@@ -35,11 +20,9 @@ type Future[T any] struct {
 }
 
 func newFuture[T any]() *Future[T] {
-	lock := &queueLock{}
-	return &Future[T]{
-		mu:    lock,
-		ready: sync.NewCond(lock),
-	}
+	f := &Future[T]{}
+	f.ready = sync.NewCond(&f.mu)
+	return f
 }
 
 func (f *Future[T]) fulfil(value T) {
@@ -141,7 +124,7 @@ type Handle struct {
 }
 
 type ThreadPool struct {
-	mu             queueLock
+	mu             sync.Mutex
 	ready          *sync.Cond
 	tasks          taskQueue
 	waitingWorkers int
@@ -230,8 +213,15 @@ func (p *ThreadPool) discard(value task) {
 func SubmitValue[T any](ctx context.Context, p *ThreadPool, run func(context.Context) T) *Future[T] {
 	future := newFuture[T]()
 	p.submit(p.makeTask(ctx, func(taskCtx context.Context) {
-		defer future.abandon()
-		future.fulfil(run(taskCtx))
+		fulfilled := false
+		defer func() {
+			if !fulfilled {
+				future.abandon()
+			}
+		}()
+		value := run(taskCtx)
+		future.fulfil(value)
+		fulfilled = true
 	}, future.abandon))
 	return future
 }
@@ -241,12 +231,11 @@ func (p *ThreadPool) Shutdown() { p.stopPool(false) }
 func (p *ThreadPool) ShutdownNow() { p.stopPool(true) }
 
 func (p *ThreadPool) stopPool(now bool) {
-	defer p.cancel()
-
 	p.mu.Lock()
 	if p.stopped {
 		p.mu.Unlock()
 		p.workers.Wait()
+		p.cancel()
 		return
 	}
 	p.stopped = true
@@ -265,6 +254,9 @@ func (p *ThreadPool) stopPool(now bool) {
 	}
 
 	p.workers.Wait()
+	if !now {
+		p.cancel()
+	}
 }
 
 func (p *ThreadPool) nextTask() (task, bool) {
@@ -460,9 +452,12 @@ func spawnTree(handle Handle, completed *atomic.Uint64, failed *atomic.Uint64, d
 	})
 }
 
-func waitForCounter(counter *atomic.Uint64, target uint64, timeout time.Duration) bool {
+func waitForCounter(counter, failed *atomic.Uint64, target uint64, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for counter.Load() < target {
+		if failed != nil && failed.Load() != 0 {
+			return false
+		}
 		if time.Now().After(deadline) {
 			return false
 		}
@@ -489,7 +484,7 @@ func RunNested(threads int, depth uint64) (NestedResult, error) {
 		pool.Shutdown()
 		return NestedResult{}, fmt.Errorf("nested: пул отклонил корень дерева")
 	}
-	if !waitForCounter(completed, expected, 30*time.Second) || failed.Load() != 0 {
+	if !waitForCounter(completed, failed, expected, 30*time.Second) || failed.Load() != 0 {
 		pool.ShutdownNow()
 		return NestedResult{}, fmt.Errorf("nested: дерево не завершилось или пул отклонил задачи")
 	}
@@ -511,7 +506,7 @@ func RunBench(threads int, tasks uint64) (BenchResult, error) {
 		}
 		accepted++
 	}
-	if !waitForCounter(&counter, accepted, 30*time.Second) {
+	if !waitForCounter(&counter, nil, accepted, 30*time.Second) {
 		pool.ShutdownNow()
 		return BenchResult{}, fmt.Errorf("bench: задачи не завершились за отведённое время")
 	}

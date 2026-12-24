@@ -2,6 +2,7 @@ package solution
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
 	"sync"
@@ -29,12 +30,18 @@ var _ [unsafe.Sizeof(doubleSlot{}) - cacheLineSize]byte
 var _ [cacheLineSize - unsafe.Sizeof(doubleSlot{})]byte
 
 func alignedSlots[T any](count int) []T {
+	if count < 0 {
+		panic("solution: negative slot count")
+	}
 	if count == 0 {
 		return nil
 	}
 	size := unsafe.Sizeof(*new(T))
 	if size != cacheLineSize {
 		panic("solution: slot size must equal one cache line")
+	}
+	if count > math.MaxInt/cacheLineSize-1 {
+		panic("solution: slot count overflow")
 	}
 	raw := make([]byte, (count+1)*cacheLineSize)
 	address := uintptr(unsafe.Pointer(&raw[0]))
@@ -163,7 +170,7 @@ func scanBlock(input, output []uint64, local uint64, mode ScanMode) {
 	}
 }
 
-func integerBlockSums(data []uint64, threads int) ([]u64Slot, error) {
+func parallelBlockSums[T, S any](data []T, threads int, sumBlock func([]T) S) ([]S, error) {
 	workers, err := workerCount(len(data), threads)
 	if err != nil {
 		return nil, err
@@ -171,9 +178,9 @@ func integerBlockSums(data []uint64, threads int) ([]u64Slot, error) {
 	if workers == 0 {
 		return nil, nil
 	}
-	partials := alignedSlots[u64Slot](workers)
+	partials := alignedSlots[S](workers)
 	if workers == 1 {
-		partials[0].value = SequentialReduce(data)
+		partials[0] = sumBlock(data)
 		return partials, nil
 	}
 
@@ -183,42 +190,26 @@ func integerBlockSums(data []uint64, threads int) ([]u64Slot, error) {
 		go func(index int) {
 			defer wait.Done()
 			begin, end := blockRange(len(data), workers, index)
-			partials[index].value = SequentialReduce(data[begin:end])
+			partials[index] = sumBlock(data[begin:end])
 		}(index)
 	}
 	begin0, end0 := blockRange(len(data), workers, 0)
-	partials[0].value = SequentialReduce(data[begin0:end0])
+	partials[0] = sumBlock(data[begin0:end0])
 	wait.Wait()
 	return partials, nil
 }
 
-func floatBlockSums(data []float64, threads int, kahan bool) ([]doubleSlot, error) {
-	workers, err := workerCount(len(data), threads)
-	if err != nil {
-		return nil, err
-	}
-	if workers == 0 {
-		return nil, nil
-	}
-	partials := alignedSlots[doubleSlot](workers)
-	if workers == 1 {
-		partials[0].sum, partials[0].compensation = sumFloatBlock(data, kahan)
-		return partials, nil
-	}
+func integerBlockSums(data []uint64, threads int) ([]u64Slot, error) {
+	return parallelBlockSums(data, threads, func(block []uint64) u64Slot {
+		return u64Slot{value: SequentialReduce(block)}
+	})
+}
 
-	var wait sync.WaitGroup
-	wait.Add(workers - 1)
-	for index := 1; index < workers; index++ {
-		go func(index int) {
-			defer wait.Done()
-			begin, end := blockRange(len(data), workers, index)
-			partials[index].sum, partials[index].compensation = sumFloatBlock(data[begin:end], kahan)
-		}(index)
-	}
-	begin0, end0 := blockRange(len(data), workers, 0)
-	partials[0].sum, partials[0].compensation = sumFloatBlock(data[begin0:end0], kahan)
-	wait.Wait()
-	return partials, nil
+func floatBlockSums(data []float64, threads int, kahan bool) ([]doubleSlot, error) {
+	return parallelBlockSums(data, threads, func(block []float64) doubleSlot {
+		sum, comp := sumFloatBlock(block, kahan)
+		return doubleSlot{sum: sum, compensation: comp}
+	})
 }
 
 func ReduceParallel(data []uint64, threads int) (uint64, error) {

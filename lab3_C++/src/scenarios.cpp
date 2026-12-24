@@ -116,7 +116,8 @@ BarrierResult run_barrier(uint32_t threads, uint64_t rounds) {
                     }
                     const uint64_t expected = static_cast<uint64_t>(threads) * (round + 1);
                     if (arrivals.load(std::memory_order_relaxed) < expected ||
-                        barrier.generation() != static_cast<uint32_t>(round + 1)) {
+                        static_cast<int32_t>(barrier.generation() -
+                                             static_cast<uint32_t>(round + 1)) < 0) {
                         violations.fetch_add(1, std::memory_order_relaxed);
                     }
                 }

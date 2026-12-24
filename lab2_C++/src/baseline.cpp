@@ -14,7 +14,7 @@ struct Counter {
     std::mutex mutex;
     std::atomic<uint64_t> value{0};
     std::atomic<uint32_t> inside{0};
-    std::atomic<uint32_t> max_inside{1};
+    std::atomic<uint32_t> max_inside{0};
 
     void bump() {
         const uint32_t now = inside.fetch_add(1, std::memory_order_relaxed) + 1;

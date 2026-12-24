@@ -1,15 +1,23 @@
 pub mod executor;
 pub mod future_promise;
 
-pub use executor::{Executor, await_shared, block_on};
+pub use executor::{Executor, block_on};
 pub use future_promise::{FutureError, Promise, SharedFuture, promise_pair};
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Instant;
+
+pub(crate) fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn wait_unpoison<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
 
 pub const MAX_THREADS: usize = 256;
 
@@ -152,7 +160,7 @@ pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
         let g = Arc::clone(&gate);
         handles.push(thread::spawn(move || {
             {
-                let mut count = g.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut count = lock_unpoison(&g.0);
                 *count += 1;
                 if *count == waiters {
                     g.1.notify_one();
@@ -163,9 +171,9 @@ pub fn check_future_promise(waiters: usize) -> Result<FutureCheck, String> {
     }
 
     if waiters > 0 {
-        let mut count = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = lock_unpoison(&gate.0);
         while *count < waiters {
-            count = gate.1.wait(count).unwrap_or_else(|e| e.into_inner());
+            count = wait_unpoison(&gate.1, count);
         }
     }
 

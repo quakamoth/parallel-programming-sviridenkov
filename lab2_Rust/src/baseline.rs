@@ -30,7 +30,7 @@ impl Counter {
         Self {
             value: AtomicU64::new(0),
             inside: AtomicU32::new(0),
-            max_inside: AtomicU32::new(1),
+            max_inside: AtomicU32::new(0),
         }
     }
 

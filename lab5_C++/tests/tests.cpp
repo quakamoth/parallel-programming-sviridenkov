@@ -12,7 +12,6 @@
 
 TEST("pool: список свободных выдаёт адреса в порядке FIFO") {
     pp::lab05::NodePool pool;
-    pool.clear_free_list();
 
     pp::lab05::Node* first = pool.allocate(1);
     pp::lab05::Node* second = pool.allocate(2);

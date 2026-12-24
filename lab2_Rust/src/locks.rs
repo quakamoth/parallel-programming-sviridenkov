@@ -119,10 +119,6 @@ impl ParkQueue {
         });
     }
 
-    pub fn has_waiters(&self) -> bool {
-        self.with_waiters(|waiters| waiters.iter().any(Option::is_some))
-    }
-
     fn wake_one(&self) {
         if let Some((_, t)) = self.with_waiters(|w| w.iter_mut().find_map(Option::take)) {
             t.unpark();
@@ -289,14 +285,8 @@ impl RWLock {
                 }
                 spin_loop();
             }
-            let (slot, id) = self.queue.push_current();
-            fence(Ordering::SeqCst);
-            if self.try_read() {
-                self.queue.remove(slot, id);
-                return;
-            }
-            thread::park();
-            self.queue.remove(slot, id);
+            self.park_until(|| self.try_read());
+            return;
         }
     }
 
